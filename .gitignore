@@ -1,5 +1,6 @@
 # build output
 transformer
+/test/tokenizer_test
 *.o
 
 # IDEs

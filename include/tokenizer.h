@@ -1,36 +1,23 @@
-
 #ifndef TOK_H
 #define TOK_H
 
 #include <stddef.h>
 #include "hashmap.h"
 
+// Each punctuation or whitespace byte is a separate token.
+// The returned array ends with NULL, including for empty input.
+char **split_tokens(const char *content);
+void free_tokens(char **tokens);
 
-//Much like a python split function, but in this case, you should also split on punctuation.
-//Unlike split() however, whitespace (" ", "\t", "\n") are tracked as their own tokens
-//punctuation also is considered its own token.
-// Ex: eax, -> ["eax", ","]
-char **split_tokens(char *content);
+// Initialize vocab with hashmap_create. IDs start at zero in first-seen order.
+// The vocabulary owns its entries across calls. Returns 0 on success.
+int encode_tokens(char **tokens, struct hashmap_s *vocab);
+void free_vocab(struct hashmap_s *vocab);
 
+// Caller frees the returned array. Unknown tokens or allocation failure return NULL.
+int *get_token_ids(struct hashmap_s *vocab, char **tokens, size_t count);
 
-//key: token str, value: integer ID --> if not seen, assign id, counter++;
-//Why have an id? It will be the row index in the embedding matrix for the given token.
-void encode_tokens(char **toks, struct hashmap_s *token_encode_map);
-// either that or do it this way: struct hashmap_s encode_tokens(char **toks);
+// Read a text file into a caller-owned string. Returns NULL on error.
+char *read_file_content(const char *path);
 
-
-//returns an arr of the retrieved token ids in order given input **toks
-int *get_token_ids(struct hashmap_s *token_encode_map, char **toks, size_t num_tokens);
-
-
-//needed before we can do split_tokens on ex: train.txt
-char *read_file_content(char *path);
-//important note. We also need a train_test_split on ryans data
-//you can either make some C logic or use scikitlearn in a quick python script
-
-//optional / python prob better
-void train_test_split(char *path);
-
-
-
-#endif //TOK_H
+#endif
