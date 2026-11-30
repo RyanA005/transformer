@@ -2,7 +2,7 @@ CC = gcc
 CFLAGS = -Wall -Wextra -O2 -Iinclude
 LDFLAGS = -lm
 
-SRC = src/main.c src/helpers.c src/model.c src/normalization.c src/train.c
+SRC = src/main.c src/helpers.c src/model.c src/normalization.c src/train.c src/tokenizer.c
 BIN = transformer
 
 .PHONY: all clean run
