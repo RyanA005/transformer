@@ -2,7 +2,7 @@ CC = gcc
 CFLAGS = -Wall -Wextra -O2 -Iinclude
 LDFLAGS = -lm
 
-SRC = src/main.c src/helpers.c src/model.c src/normalization.c src/train.c src/tokenizer.c
+SRC = src/main.c src/helpers.c src/model.c src/normalization.c src/train.c src/tokenizer.c src/dataset.c
 LIB_SRC = src/helpers.c src/model.c src/normalization.c src/train.c src/tokenizer.c
 BIN = transformer
 
@@ -12,7 +12,7 @@ TEST_BINS = test/tokenizer_test test/math_test test/overfit_test
 
 all: $(BIN)
 
-$(BIN): $(SRC) include/helpers.h include/model.h include/train.h include/tokenizer.h include/hashmap.h include/normalization.h
+$(BIN): $(SRC) include/helpers.h include/model.h include/train.h include/tokenizer.h include/hashmap.h include/normalization.h include/dataset.h
 	$(CC) $(CFLAGS) -o $@ $(SRC) $(LDFLAGS)
 
 run: $(BIN)
