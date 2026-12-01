@@ -84,7 +84,12 @@ int runtime_init(struct runtime *rt, const struct transformer *t);
 int model_forward(const struct transformer *t, struct runtime *rt,
                   const int *token_ids, size_t seq_len);
 
+/*
+  Binary checkpoint: magic "TRFM", version, dims, then float blobs in
+  model_init order (embeddings, per-block weights/norms, final norm).
+*/
 int model_save(const struct transformer *t, const char *path);
+int model_load(struct transformer *t, const char *path);
 
 void model_free(struct transformer *t);
 

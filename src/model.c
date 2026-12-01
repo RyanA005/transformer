@@ -3,11 +3,76 @@
 //
 
 #include "../include/model.h"
+#include <stdio.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include "../include/helpers.h"
 #include "../include/normalization.h"
 #include <math.h>
+
+#define MODEL_MAGIC "TRFM"
+#define MODEL_VERSION 1u
+
+static int write_u32(FILE *f, uint32_t v) {
+    return fwrite(&v, sizeof(v), 1, f) == 1 ? 0 : -1;
+}
+
+static int write_u64(FILE *f, uint64_t v) {
+    return fwrite(&v, sizeof(v), 1, f) == 1 ? 0 : -1;
+}
+
+static int write_f32s(FILE *f, const float *data, size_t n) {
+    if (n == 0) return 0;
+    if (data == NULL) return -1;
+    return fwrite(data, sizeof(float), n, f) == n ? 0 : -1;
+}
+
+static int read_u32(FILE *f, uint32_t *v) {
+    return fread(v, sizeof(*v), 1, f) == 1 ? 0 : -1;
+}
+
+static int read_u64(FILE *f, uint64_t *v) {
+    return fread(v, sizeof(*v), 1, f) == 1 ? 0 : -1;
+}
+
+static int read_f32s(FILE *f, float *data, size_t n) {
+    if (n == 0) return 0;
+    if (data == NULL) return -1;
+    return fread(data, sizeof(float), n, f) == n ? 0 : -1;
+}
+
+static int write_block(FILE *f, const struct transformer_block *b, size_t dim) {
+    size_t d2 = dim * dim;
+    size_t d4 = dim * 4 * dim;
+    if (write_f32s(f, b->query_weights, d2) != 0) return -1;
+    if (write_f32s(f, b->key_weights, d2) != 0) return -1;
+    if (write_f32s(f, b->value_weights, d2) != 0) return -1;
+    if (write_f32s(f, b->attn_output_weights, d2) != 0) return -1;
+    if (write_f32s(f, b->attn_norm_gamma, dim) != 0) return -1;
+    if (write_f32s(f, b->attn_norm_beta, dim) != 0) return -1;
+    if (write_f32s(f, b->mlp_norm_gamma, dim) != 0) return -1;
+    if (write_f32s(f, b->mlp_norm_beta, dim) != 0) return -1;
+    if (write_f32s(f, b->mlp_up_weights, d4) != 0) return -1;
+    if (write_f32s(f, b->mlp_down_weights, d4) != 0) return -1;
+    return 0;
+}
+
+static int read_block(FILE *f, struct transformer_block *b, size_t dim) {
+    size_t d2 = dim * dim;
+    size_t d4 = dim * 4 * dim;
+    if (read_f32s(f, b->query_weights, d2) != 0) return -1;
+    if (read_f32s(f, b->key_weights, d2) != 0) return -1;
+    if (read_f32s(f, b->value_weights, d2) != 0) return -1;
+    if (read_f32s(f, b->attn_output_weights, d2) != 0) return -1;
+    if (read_f32s(f, b->attn_norm_gamma, dim) != 0) return -1;
+    if (read_f32s(f, b->attn_norm_beta, dim) != 0) return -1;
+    if (read_f32s(f, b->mlp_norm_gamma, dim) != 0) return -1;
+    if (read_f32s(f, b->mlp_norm_beta, dim) != 0) return -1;
+    if (read_f32s(f, b->mlp_up_weights, d4) != 0) return -1;
+    if (read_f32s(f, b->mlp_down_weights, d4) != 0) return -1;
+    return 0;
+}
 
 static float *alloc_buf(size_t n_floats) {
     return malloc(n_floats * sizeof(float));
@@ -315,21 +380,112 @@ int model_forward(const struct transformer *t, struct runtime *rt,
     return 0;
 }
 
-void model_free(struct transformer *t) {
+int model_save(const struct transformer *t, const char *path) {
+    if (t == NULL || path == NULL || t->blocks == NULL) return -1;
+
+    FILE *f = fopen(path, "wb");
+    if (f == NULL) return -1;
+
+    int rc = -1;
+    size_t dim = t->dim;
+    size_t vocab = t->vocab_size;
+
+    if (fwrite(MODEL_MAGIC, 1, 4, f) != 4) goto done;
+    if (write_u32(f, MODEL_VERSION) != 0) goto done;
+    if (write_u64(f, (uint64_t)t->vocab_size) != 0) goto done;
+    if (write_u64(f, (uint64_t)t->dim) != 0) goto done;
+    if (write_u64(f, (uint64_t)t->max_context) != 0) goto done;
+    if (write_u64(f, (uint64_t)t->num_layers) != 0) goto done;
+    if (write_u64(f, (uint64_t)t->num_heads) != 0) goto done;
+
+    if (write_f32s(f, t->token_embeddings, vocab * dim) != 0) goto done;
+    if (write_f32s(f, t->position_embeddings, t->max_context * dim) != 0) goto done;
+    if (write_f32s(f, t->unembedding_weights, dim * vocab) != 0) goto done;
+
     for (size_t l = 0; l < t->num_layers; l++) {
-        struct transformer_block *b = &t->blocks[l];
-        free(b->query_weights);
-        free(b->key_weights);
-        free(b->value_weights);
-        free(b->attn_output_weights);
-        free(b->mlp_up_weights);
-        free(b->mlp_down_weights);
-        free(b->attn_norm_gamma); free(b->attn_norm_beta);
-        free(b->mlp_norm_gamma);  free(b->mlp_norm_beta);
+        if (write_block(f, &t->blocks[l], dim) != 0) goto done;
     }
-    free(t->blocks);
+
+    if (write_f32s(f, t->final_norm_gamma, dim) != 0) goto done;
+    if (write_f32s(f, t->final_norm_beta, dim) != 0) goto done;
+
+    rc = 0;
+done:
+    fclose(f);
+    if (rc != 0) remove(path);
+    return rc;
+}
+
+int model_load(struct transformer *t, const char *path) {
+    if (t == NULL || path == NULL) return -1;
+
+    FILE *f = fopen(path, "rb");
+    if (f == NULL) return -1;
+
+    int rc = -1;
+    char magic[4];
+    uint32_t version = 0;
+    uint64_t vocab_size = 0, dim = 0, max_context = 0, num_layers = 0, num_heads = 0;
+
+    if (fread(magic, 1, 4, f) != 4) goto done;
+    if (memcmp(magic, MODEL_MAGIC, 4) != 0) goto done;
+    if (read_u32(f, &version) != 0 || version != MODEL_VERSION) goto done;
+    if (read_u64(f, &vocab_size) != 0) goto done;
+    if (read_u64(f, &dim) != 0) goto done;
+    if (read_u64(f, &max_context) != 0) goto done;
+    if (read_u64(f, &num_layers) != 0) goto done;
+    if (read_u64(f, &num_heads) != 0) goto done;
+
+    if (vocab_size == 0 || dim == 0 || max_context == 0 ||
+        num_layers == 0 || num_heads == 0 || dim % num_heads != 0) {
+        goto done;
+    }
+
+    if (model_init(t, (size_t)vocab_size, (size_t)dim, (size_t)max_context,
+                   (size_t)num_layers, (size_t)num_heads) != 0) {
+        goto done;
+    }
+
+    if (read_f32s(f, t->token_embeddings, (size_t)(vocab_size * dim)) != 0) goto fail;
+    if (read_f32s(f, t->position_embeddings, (size_t)(max_context * dim)) != 0) goto fail;
+    if (read_f32s(f, t->unembedding_weights, (size_t)(dim * vocab_size)) != 0) goto fail;
+
+    for (size_t l = 0; l < t->num_layers; l++) {
+        if (read_block(f, &t->blocks[l], (size_t)dim) != 0) goto fail;
+    }
+
+    if (read_f32s(f, t->final_norm_gamma, (size_t)dim) != 0) goto fail;
+    if (read_f32s(f, t->final_norm_beta, (size_t)dim) != 0) goto fail;
+
+    rc = 0;
+    goto done;
+
+fail:
+    model_free(t);
+done:
+    fclose(f);
+    return rc;
+}
+
+void model_free(struct transformer *t) {
+    if (t == NULL) return;
+    if (t->blocks != NULL) {
+        for (size_t l = 0; l < t->num_layers; l++) {
+            struct transformer_block *b = &t->blocks[l];
+            free(b->query_weights);
+            free(b->key_weights);
+            free(b->value_weights);
+            free(b->attn_output_weights);
+            free(b->mlp_up_weights);
+            free(b->mlp_down_weights);
+            free(b->attn_norm_gamma); free(b->attn_norm_beta);
+            free(b->mlp_norm_gamma);  free(b->mlp_norm_beta);
+        }
+        free(t->blocks);
+    }
     free(t->token_embeddings);
     free(t->position_embeddings);
     free(t->unembedding_weights);
     free(t->final_norm_gamma); free(t->final_norm_beta);
+    memset(t, 0, sizeof(*t));
 }

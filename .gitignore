@@ -1,12 +1,14 @@
 # build output
 transformer
 /test/tokenizer_test
+/test/math_test
+/test/overfit_test
 *.o
 
 # IDEs
 .idea/
 .vscode/
 
-# training artifacts / checkpoints (uncomment when they exist)
-# *.bin
-# *.ckpt
+# training artifacts / checkpoints
+*.bin
+*.ckpt
