@@ -12,3 +12,11 @@ transformer
 # training artifacts / checkpoints
 *.bin
 *.ckpt
+
+# prepared data
+/data/*
+!/data/.gitkeep
+
+# python
+**/__pycache__/
+*.pyc
