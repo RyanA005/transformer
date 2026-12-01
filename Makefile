@@ -4,9 +4,10 @@ LDFLAGS = -lm
 
 SRC = src/main.c src/helpers.c src/model.c src/normalization.c src/train.c src/tokenizer.c src/dataset.c
 LIB_SRC = src/helpers.c src/model.c src/normalization.c src/train.c src/tokenizer.c
+PIPELINE_SRC = $(LIB_SRC) src/dataset.c
 BIN = transformer
 
-TEST_BINS = test/tokenizer_test test/math_test test/overfit_test
+TEST_BINS = test/tokenizer_test test/math_test test/overfit_test test/pipeline_test
 
 .PHONY: all clean run test
 
@@ -29,6 +30,9 @@ test/math_test: test/math_test.c src/helpers.c include/helpers.h
 
 test/overfit_test: test/overfit_test.c $(LIB_SRC) include/helpers.h include/model.h include/train.h include/normalization.h
 	$(CC) $(CFLAGS) -o $@ test/overfit_test.c $(LIB_SRC) $(LDFLAGS)
+
+test/pipeline_test: test/pipeline_test.c $(PIPELINE_SRC) include/dataset.h include/helpers.h include/model.h include/train.h include/normalization.h
+	$(CC) $(CFLAGS) -o $@ test/pipeline_test.c $(PIPELINE_SRC) $(LDFLAGS)
 
 clean:
 	rm -f $(BIN) $(TEST_BINS)
