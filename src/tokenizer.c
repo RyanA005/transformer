@@ -113,3 +113,105 @@ char *read_file_content(const char *path) {
     fclose(file);
     return content;
 }
+
+static char *unescape_token(const char *esc) {
+    size_t n = strlen(esc);
+    char *out = malloc(n + 1);
+    if (!out) return NULL;
+    size_t j = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (esc[i] == '\\' && i + 1 < n) {
+            char nxt = esc[++i];
+            if (nxt == 'n') out[j++] = '\n';
+            else if (nxt == 't') out[j++] = '\t';
+            else if (nxt == 'r') out[j++] = '\r';
+            else if (nxt == '\\') out[j++] = '\\';
+            else out[j++] = nxt;
+        } else {
+            out[j++] = esc[i];
+        }
+    }
+    out[j] = '\0';
+    return out;
+}
+
+void free_id_to_token(char **id_to_token, size_t n) {
+    if (!id_to_token) return;
+    for (size_t i = 0; i < n; i++) free(id_to_token[i]);
+    free(id_to_token);
+}
+
+int load_vocab_file(const char *path, struct hashmap_s *vocab,
+                    char ***id_to_token, size_t *out_n) {
+    if (!path || !vocab || !id_to_token || !out_n) return -1;
+    *id_to_token = NULL;
+    *out_n = 0;
+
+    FILE *f = fopen(path, "r");
+    if (!f) return -1;
+
+    size_t cap = 64;
+    size_t n = 0;
+    char **table = calloc(cap, sizeof(*table));
+    if (!table) {
+        fclose(f);
+        return -1;
+    }
+
+    char line[4096];
+    while (fgets(line, sizeof(line), f)) {
+        size_t len = strlen(line);
+        while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r'))
+            line[--len] = '\0';
+        if (len == 0) continue;
+
+        char *tab = strchr(line, '\t');
+        if (!tab) goto fail;
+        *tab = '\0';
+        char *end = NULL;
+        long id = strtol(line, &end, 10);
+        if (end == line || id < 0 || (size_t)id > SIZE_MAX / 2) goto fail;
+
+        char *tok = unescape_token(tab + 1);
+        if (!tok) goto fail;
+
+        size_t need = (size_t)id + 1;
+        if (need > cap) {
+            size_t ncap = cap;
+            while (ncap < need) ncap *= 2;
+            char **nt = realloc(table, ncap * sizeof(*nt));
+            if (!nt) {
+                free(tok);
+                goto fail;
+            }
+            for (size_t i = cap; i < ncap; i++) nt[i] = NULL;
+            table = nt;
+            cap = ncap;
+        }
+        if (table[id] != NULL) {
+            free(tok);
+            goto fail;
+        }
+        table[id] = tok;
+        if (need > n) n = need;
+
+        size_t tlen = strlen(tok);
+        struct vocab_entry *entry = malloc(sizeof(*entry) + tlen + 1);
+        if (!entry) goto fail;
+        entry->id = (int)id;
+        memcpy(entry->text, tok, tlen + 1);
+        if (hashmap_put(vocab, entry->text, tlen, entry)) {
+            free(entry);
+            goto fail;
+        }
+    }
+    fclose(f);
+    *id_to_token = table;
+    *out_n = n;
+    return 0;
+
+fail:
+    fclose(f);
+    free_id_to_token(table, cap);
+    return -1;
+}
