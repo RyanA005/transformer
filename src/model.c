@@ -42,38 +42,6 @@ static int read_f32s(FILE *f, float *data, size_t n) {
     return fread(data, sizeof(float), n, f) == n ? 0 : -1;
 }
 
-static int write_block(FILE *f, const struct transformer_block *b, size_t dim) {
-    size_t d2 = dim * dim;
-    size_t d4 = dim * 4 * dim;
-    if (write_f32s(f, b->query_weights, d2) != 0) return -1;
-    if (write_f32s(f, b->key_weights, d2) != 0) return -1;
-    if (write_f32s(f, b->value_weights, d2) != 0) return -1;
-    if (write_f32s(f, b->attn_output_weights, d2) != 0) return -1;
-    if (write_f32s(f, b->attn_norm_gamma, dim) != 0) return -1;
-    if (write_f32s(f, b->attn_norm_beta, dim) != 0) return -1;
-    if (write_f32s(f, b->mlp_norm_gamma, dim) != 0) return -1;
-    if (write_f32s(f, b->mlp_norm_beta, dim) != 0) return -1;
-    if (write_f32s(f, b->mlp_up_weights, d4) != 0) return -1;
-    if (write_f32s(f, b->mlp_down_weights, d4) != 0) return -1;
-    return 0;
-}
-
-static int read_block(FILE *f, struct transformer_block *b, size_t dim) {
-    size_t d2 = dim * dim;
-    size_t d4 = dim * 4 * dim;
-    if (read_f32s(f, b->query_weights, d2) != 0) return -1;
-    if (read_f32s(f, b->key_weights, d2) != 0) return -1;
-    if (read_f32s(f, b->value_weights, d2) != 0) return -1;
-    if (read_f32s(f, b->attn_output_weights, d2) != 0) return -1;
-    if (read_f32s(f, b->attn_norm_gamma, dim) != 0) return -1;
-    if (read_f32s(f, b->attn_norm_beta, dim) != 0) return -1;
-    if (read_f32s(f, b->mlp_norm_gamma, dim) != 0) return -1;
-    if (read_f32s(f, b->mlp_norm_beta, dim) != 0) return -1;
-    if (read_f32s(f, b->mlp_up_weights, d4) != 0) return -1;
-    if (read_f32s(f, b->mlp_down_weights, d4) != 0) return -1;
-    return 0;
-}
-
 static float *alloc_buf(size_t n_floats) {
     return malloc(n_floats * sizeof(float));
 }
@@ -98,43 +66,97 @@ static void free_layer_bufs(float **arr, size_t num_layers) {
     free(arr);
 }
 
-// randomly initialize the embeddings to floats within some small range centered around 0
+static float *take_weights(float **next, size_t count) {
+    float *start = *next;
+    *next += count;
+    return start;
+}
+
+int model_alloc(struct transformer *t, size_t vocab_size, size_t dim,
+    size_t max_context, size_t num_layers, size_t num_heads) {
+
+    if (t == NULL || dim == 0 || vocab_size == 0 || max_context == 0 ||
+        num_heads == 0 || dim % num_heads != 0) return -1;
+
+    if (num_layers > SIZE_MAX / sizeof(*t->blocks)) return -1;
+    size_t block_bytes = num_layers * sizeof(*t->blocks);
+    size_t alignment = _Alignof(float);
+    size_t padding = (alignment - block_bytes % alignment) % alignment;
+    if (block_bytes > SIZE_MAX - padding) return -1;
+    size_t weight_offset = block_bytes + padding;
+    size_t capacity = (SIZE_MAX - weight_offset) / sizeof(float);
+
+    // Each block has 12 dim-by-dim matrices' worth of weights and four vectors.
+    if (dim > (SIZE_MAX - 4) / 12) return -1;
+    size_t block_width = 12 * dim + 4;
+    if (num_layers > capacity / dim / block_width) return -1;
+    size_t layer_weights = num_layers * block_width * dim;
+
+    // Outside the blocks: two vocab matrices, positions, and two norm vectors.
+    size_t remaining_width = (capacity - layer_weights) / dim;
+    if (remaining_width < 2 || max_context > remaining_width - 2 ||
+        vocab_size > (remaining_width - 2 - max_context) / 2) return -1;
+    size_t weight_count = layer_weights + (2 * vocab_size + max_context + 2) * dim;
+    unsigned char *storage = malloc(weight_offset + weight_count * sizeof(float));
+    if (storage == NULL) return -1;
+
+    *t = (struct transformer){
+        .vocab_size = vocab_size, .dim = dim, .max_context = max_context,
+        .num_layers = num_layers, .num_heads = num_heads,
+        .blocks = (struct transformer_block *)storage,
+        .weights = (float *)(storage + weight_offset),
+        .weight_count = weight_count
+    };
+
+    // Keep the float payload in the version 1 checkpoint order.
+    float *next = t->weights;
+    t->token_embeddings = take_weights(&next, vocab_size * dim);
+    t->position_embeddings = take_weights(&next, max_context * dim);
+    t->unembedding_weights = take_weights(&next, dim * vocab_size);
+    for (size_t l = 0; l < num_layers; l++) {
+        struct transformer_block *b = &t->blocks[l];
+        b->query_weights       = take_weights(&next, dim * dim);
+        b->key_weights         = take_weights(&next, dim * dim);
+        b->value_weights       = take_weights(&next, dim * dim);
+        b->attn_output_weights = take_weights(&next, dim * dim);
+        b->attn_norm_gamma     = take_weights(&next, dim);
+        b->attn_norm_beta      = take_weights(&next, dim);
+        b->mlp_norm_gamma      = take_weights(&next, dim);
+        b->mlp_norm_beta       = take_weights(&next, dim);
+        b->mlp_up_weights      = take_weights(&next, dim * 4 * dim);
+        b->mlp_down_weights    = take_weights(&next, 4 * dim * dim);
+    }
+    t->final_norm_gamma = take_weights(&next, dim);
+    t->final_norm_beta = take_weights(&next, dim);
+    return 0;
+}
+
+static void randomize_weights(float *weights, size_t count) {
+    for (size_t i = 0; i < count; i++) weights[i] = rand_uniform(0.02f);
+}
+
+static void init_norm(float *gamma, float *beta, size_t dim) {
+    for (size_t i = 0; i < dim; i++) {
+        gamma[i] = 1.0f;
+        beta[i] = 0.0f;
+    }
+}
+
 int model_init(struct transformer *t, size_t vocab_size, size_t dim,
     size_t max_context, size_t num_layers, size_t num_heads) {
 
-    if (t == NULL || dim == 0 || vocab_size == 0) {
+    if (model_alloc(t, vocab_size, dim, max_context, num_layers, num_heads) != 0)
         return -1;
-    }
 
-    t->vocab_size = vocab_size;
-    t->dim = dim;
-    t->max_context = max_context;
-    t->num_layers = num_layers;
-    t->num_heads= num_heads;
-
-    t->token_embeddings    = alloc_random_matrix(vocab_size, dim);
-    t->position_embeddings = alloc_random_matrix(max_context, dim);
-    t->unembedding_weights = alloc_random_matrix(dim, vocab_size);
-
-    t->blocks = malloc(num_layers * sizeof(struct transformer_block));
+    randomize_weights(t->weights, (2 * vocab_size + max_context) * dim);
     for (size_t l = 0; l < num_layers; l++) {
         struct transformer_block *b = &t->blocks[l];
-        b->query_weights       = alloc_random_matrix(dim, dim);
-        b->key_weights         = alloc_random_matrix(dim, dim);
-        b->value_weights       = alloc_random_matrix(dim, dim);
-        b->attn_output_weights = alloc_random_matrix(dim, dim);
-        b->mlp_up_weights      = alloc_random_matrix(dim, 4 * dim);
-        b->mlp_down_weights    = alloc_random_matrix(4 * dim, dim);
-
-        b->attn_norm_gamma = alloc_filled_vector(dim, 1.0f);
-        b->attn_norm_beta  = alloc_filled_vector(dim, 0.0f);
-        b->mlp_norm_gamma  = alloc_filled_vector(dim, 1.0f);
-        b->mlp_norm_beta   = alloc_filled_vector(dim, 0.0f);
+        randomize_weights(b->query_weights, 4 * dim * dim);
+        randomize_weights(b->mlp_up_weights, 8 * dim * dim);
+        init_norm(b->attn_norm_gamma, b->attn_norm_beta, dim);
+        init_norm(b->mlp_norm_gamma, b->mlp_norm_beta, dim);
     }
-
-    t->final_norm_gamma = alloc_filled_vector(dim, 1.0f);
-    t->final_norm_beta  = alloc_filled_vector(dim, 0.0f);
-
+    init_norm(t->final_norm_gamma, t->final_norm_beta, dim);
     return 0;
 }
 
@@ -387,9 +409,6 @@ int model_save(const struct transformer *t, const char *path) {
     if (f == NULL) return -1;
 
     int rc = -1;
-    size_t dim = t->dim;
-    size_t vocab = t->vocab_size;
-
     if (fwrite(MODEL_MAGIC, 1, 4, f) != 4) goto done;
     if (write_u32(f, MODEL_VERSION) != 0) goto done;
     if (write_u64(f, (uint64_t)t->vocab_size) != 0) goto done;
@@ -398,20 +417,11 @@ int model_save(const struct transformer *t, const char *path) {
     if (write_u64(f, (uint64_t)t->num_layers) != 0) goto done;
     if (write_u64(f, (uint64_t)t->num_heads) != 0) goto done;
 
-    if (write_f32s(f, t->token_embeddings, vocab * dim) != 0) goto done;
-    if (write_f32s(f, t->position_embeddings, t->max_context * dim) != 0) goto done;
-    if (write_f32s(f, t->unembedding_weights, dim * vocab) != 0) goto done;
-
-    for (size_t l = 0; l < t->num_layers; l++) {
-        if (write_block(f, &t->blocks[l], dim) != 0) goto done;
-    }
-
-    if (write_f32s(f, t->final_norm_gamma, dim) != 0) goto done;
-    if (write_f32s(f, t->final_norm_beta, dim) != 0) goto done;
+    if (write_f32s(f, t->weights, t->weight_count) != 0) goto done;
 
     rc = 0;
 done:
-    fclose(f);
+    if (fclose(f) != 0) rc = -1;
     if (rc != 0) remove(path);
     return rc;
 }
@@ -446,16 +456,7 @@ int model_load(struct transformer *t, const char *path) {
         goto done;
     }
 
-    if (read_f32s(f, t->token_embeddings, (size_t)(vocab_size * dim)) != 0) goto fail;
-    if (read_f32s(f, t->position_embeddings, (size_t)(max_context * dim)) != 0) goto fail;
-    if (read_f32s(f, t->unembedding_weights, (size_t)(dim * vocab_size)) != 0) goto fail;
-
-    for (size_t l = 0; l < t->num_layers; l++) {
-        if (read_block(f, &t->blocks[l], (size_t)dim) != 0) goto fail;
-    }
-
-    if (read_f32s(f, t->final_norm_gamma, (size_t)dim) != 0) goto fail;
-    if (read_f32s(f, t->final_norm_beta, (size_t)dim) != 0) goto fail;
+    if (read_f32s(f, t->weights, t->weight_count) != 0) goto fail;
 
     rc = 0;
     goto done;
@@ -469,23 +470,6 @@ done:
 
 void model_free(struct transformer *t) {
     if (t == NULL) return;
-    if (t->blocks != NULL) {
-        for (size_t l = 0; l < t->num_layers; l++) {
-            struct transformer_block *b = &t->blocks[l];
-            free(b->query_weights);
-            free(b->key_weights);
-            free(b->value_weights);
-            free(b->attn_output_weights);
-            free(b->mlp_up_weights);
-            free(b->mlp_down_weights);
-            free(b->attn_norm_gamma); free(b->attn_norm_beta);
-            free(b->mlp_norm_gamma);  free(b->mlp_norm_beta);
-        }
-        free(t->blocks);
-    }
-    free(t->token_embeddings);
-    free(t->position_embeddings);
-    free(t->unembedding_weights);
-    free(t->final_norm_gamma); free(t->final_norm_beta);
+    free(t->blocks);
     memset(t, 0, sizeof(*t));
 }

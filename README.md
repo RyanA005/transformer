@@ -3,6 +3,22 @@
 This project is a full transformer written from scratch in C.
 
 
+**CPU training**
+
+```sh
+make
+./transformer --data data --steps 100 --ckpt serial.ckpt --log data/serial_loss.csv
+
+make mpi
+mpirun -np 4 ./transformer_mpi --data data --steps 100 --ckpt mpi.ckpt --log data/mpi_loss.csv
+```
+
+Each rank reads the same prepared dataset and randomly samples one
+example from its own subset on each update. Provide at least as many examples as ranks.
+Rank 0 initializes or resumes the model and broadcasts its weight buffer. The ranks compute
+their gradients locally, then use `MPI_Allreduce` to sum the gradients, divide the result
+by the number of ranks, and apply the same SGD update.
+
 **Structs**
 
 There are three important structs:

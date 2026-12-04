@@ -1,6 +1,13 @@
+#include <limits.h>
+#include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifdef USE_MPI
+#include <mpi.h>
+#endif
 
 #include "dataset.h"
 #include "hashmap.h"
@@ -39,7 +46,7 @@ static void usage(const char *argv0) {
             argv0, argv0);
 }
 
-static int parse_args(int argc, char **argv, struct app_config *cfg) {
+static int parse_args(int argc, char **argv, struct app_config *cfg, int report) {
     cfg->data_dir = "data";
     cfg->ckpt_path = "model.ckpt";
     cfg->log_path = "data/train_loss.csv";
@@ -96,32 +103,34 @@ static int parse_args(int argc, char **argv, struct app_config *cfg) {
         } else if (strcmp(arg, "--seed") == 0 && val) {
             cfg->seed = (unsigned)atoi(val); i++;
         } else if (strcmp(arg, "--help") == 0 || strcmp(arg, "-h") == 0) {
-            usage(argv[0]);
+            if (report) usage(argv[0]);
             return 1;
         } else {
-            fprintf(stderr, "unknown arg: %s\n", arg);
-            usage(argv[0]);
+            if (report) {
+                fprintf(stderr, "unknown arg: %s\n", arg);
+                usage(argv[0]);
+            }
             return -1;
         }
     }
 
     if (cfg->generate) {
         if (cfg->max_new_tokens < 1) {
-            fprintf(stderr, "invalid --max-new\n");
+            if (report) fprintf(stderr, "invalid --max-new\n");
             return -1;
         }
         return 0;
     }
 
     if (cfg->steps < 1 || cfg->start_step < 0 || cfg->lr <= 0.0f ||
-        cfg->save_every < 0) {
-        fprintf(stderr, "invalid training config\n");
+        cfg->save_every < 0 || cfg->start_step > INT_MAX - cfg->steps) {
+        if (report) fprintf(stderr, "invalid training config\n");
         return -1;
     }
     if (cfg->resume_path == NULL) {
         if (cfg->dim == 0 || cfg->max_context < 2 || cfg->num_layers == 0 ||
             cfg->num_heads == 0 || cfg->dim % cfg->num_heads != 0) {
-            fprintf(stderr, "invalid model shape\n");
+            if (report) fprintf(stderr, "invalid model shape\n");
             return -1;
         }
     }
@@ -348,112 +357,144 @@ static int run_generate(const struct app_config *cfg) {
     return 0;
 }
 
-static void cleanup_train(int *window, struct grads *g, struct runtime *rt,
-                          struct transformer *t, struct dataset *ds, FILE *logf) {
-    if (logf) fclose(logf);
-    free(window);
-    if (g) grads_free(g);
-    if (rt) runtime_free(rt);
-    if (t) model_free(t);
-    if (ds) dataset_free(ds);
+#ifdef USE_MPI
+static int broadcast_model(struct transformer *t, int rank) {
+    uint64_t shape[] = {t->vocab_size, t->dim, t->max_context, t->num_layers, t->num_heads};
+    MPI_Bcast(shape, 5, MPI_UINT64_T, 0, MPI_COMM_WORLD);
+
+    if (rank != 0 && model_alloc(t, shape[0], shape[1], shape[2], shape[3], shape[4]) != 0) {
+        fprintf(stderr, "rank %d: model allocation failed\n", rank);
+        return -1;
+    }
+    if (t->weight_count > INT_MAX) {
+        fprintf(stderr, "rank %d: model has too many parameters for MPI's int count\n", rank);
+        return -1;
+    }
+
+    // Each rank constructs its own tensor pointers. Only the floats are sent.
+    MPI_Bcast(t->weights, (int)t->weight_count, MPI_FLOAT, 0, MPI_COMM_WORLD);
+    return 0;
 }
 
-static int run_train(const struct app_config *cfg) {
-    struct dataset ds;
-    if (dataset_load(&ds, cfg->data_dir) != 0) {
-        fprintf(stderr, "failed to load dataset from %s\n", cfg->data_dir);
-        return 1;
-    }
-    printf("loaded %zu examples, %zu tokens, vocab_size=%zu\n",
-           ds.num_examples, ds.token_count, ds.vocab_size);
-    fflush(stdout);
+static void average_gradients(struct grads *g, int nprocs) {
+    float *weights = g->tensors.weights;
+    size_t count = g->tensors.weight_count;
+    MPI_Allreduce(MPI_IN_PLACE, weights, (int)count, MPI_FLOAT, MPI_SUM, MPI_COMM_WORLD);
+    for (size_t i = 0; i < count; i++) weights[i] /= (float)nprocs;
+}
+#endif
 
-    struct transformer t;
-    if (cfg->resume_path) {
-        if (model_load(&t, cfg->resume_path) != 0) {
-            fprintf(stderr, "failed to resume from %s\n", cfg->resume_path);
-            dataset_free(&ds);
-            return 1;
-        }
-        if (t.vocab_size != ds.vocab_size) {
-            fprintf(stderr, "checkpoint vocab %zu != dataset vocab %zu\n",
-                    t.vocab_size, ds.vocab_size);
-            model_free(&t);
-            dataset_free(&ds);
-            return 1;
-        }
-        printf("resumed %s (dim=%zu context=%zu layers=%zu heads=%zu)\n",
-               cfg->resume_path, t.dim, t.max_context, t.num_layers, t.num_heads);
-    } else if (model_init(&t, ds.vocab_size, cfg->dim, cfg->max_context,
-                          cfg->num_layers, cfg->num_heads) != 0) {
-        fprintf(stderr, "model_init failed\n");
-        dataset_free(&ds);
-        return 1;
-    }
-    fflush(stdout);
-
-    struct runtime rt;
-    if (runtime_init(&rt, &t) != 0) {
-        fprintf(stderr, "runtime_init failed\n");
-        model_free(&t);
-        dataset_free(&ds);
-        return 1;
-    }
-
-    struct grads g;
-    if (grads_init(&g, &t) != 0) {
-        fprintf(stderr, "grads_init failed\n");
-        runtime_free(&rt);
-        model_free(&t);
-        dataset_free(&ds);
-        return 1;
-    }
-
-    int *window = malloc(t.max_context * sizeof(int));
-    if (window == NULL) {
-        fprintf(stderr, "window alloc failed\n");
-        cleanup_train(NULL, &g, &rt, &t, &ds, NULL);
-        return 1;
-    }
-
+static int run_train(const struct app_config *cfg, int rank, int nprocs) {
+    struct dataset ds = {0};
+    struct transformer t = {0};
+    struct runtime rt = {0};
+    struct grads g = {0};
+    int *window = NULL;
     FILE *logf = NULL;
-    if (cfg->log_path != NULL && cfg->log_path[0] != '\0') {
+    int rc = 1;
+
+    if (dataset_load(&ds, cfg->data_dir) != 0) {
+        fprintf(stderr, "rank %d: failed to load dataset from %s\n", rank, cfg->data_dir);
+        goto done;
+    }
+    if (ds.num_examples < (size_t)nprocs) {
+        if (rank == 0) fprintf(stderr, "training requires at least one example per rank\n");
+        goto done;
+    }
+    if (rank == 0) {
+        printf("loaded %zu examples, %zu tokens, vocab_size=%zu\n",
+               ds.num_examples, ds.token_count, ds.vocab_size);
+        if (cfg->resume_path) {
+            if (model_load(&t, cfg->resume_path) != 0) {
+                fprintf(stderr, "failed to resume from %s\n", cfg->resume_path);
+                goto done;
+            }
+            printf("resumed %s (dim=%zu context=%zu layers=%zu heads=%zu)\n",
+                   cfg->resume_path, t.dim, t.max_context, t.num_layers, t.num_heads);
+        } else if (model_init(&t, ds.vocab_size, cfg->dim, cfg->max_context,
+                              cfg->num_layers, cfg->num_heads) != 0) {
+            fprintf(stderr, "model_init failed\n");
+            goto done;
+        }
+        fflush(stdout);
+    }
+
+#ifdef USE_MPI
+    if (nprocs > 1 && broadcast_model(&t, rank) != 0) goto done;
+#endif
+
+    if (t.vocab_size != ds.vocab_size) {
+        fprintf(stderr, "rank %d: model vocab %zu != dataset vocab %zu\n",
+                rank, t.vocab_size, ds.vocab_size);
+        goto done;
+    }
+    if (runtime_init(&rt, &t) != 0 || grads_init(&g, &t) != 0) {
+        fprintf(stderr, "rank %d: failed to initialize training buffers\n", rank);
+        goto done;
+    }
+
+    window = malloc(t.max_context * sizeof(*window));
+    if (window == NULL) {
+        fprintf(stderr, "rank %d: window alloc failed\n", rank);
+        goto done;
+    }
+
+    if (rank == 0 && cfg->log_path != NULL && cfg->log_path[0] != '\0') {
         const char *mode = cfg->resume_path ? "a" : "w";
         logf = fopen(cfg->log_path, mode);
         if (logf == NULL) {
             fprintf(stderr, "failed to open log: %s\n", cfg->log_path);
-            cleanup_train(window, &g, &rt, &t, &ds, NULL);
-            return 1;
+            goto done;
         }
         if (!cfg->resume_path)
             fprintf(logf, "step,loss,seq_len,example\n");
         fflush(logf);
     }
 
-    printf("training steps=%d start_step=%d lr=%g save_every=%d ckpt=%s log=%s\n",
-           cfg->steps, cfg->start_step, (double)cfg->lr, cfg->save_every,
-           cfg->ckpt_path, cfg->log_path ? cfg->log_path : "(none)");
-    fflush(stdout);
+    if (rank == 0) {
+        printf("training steps=%d start_step=%d lr=%g save_every=%d ckpt=%s log=%s\n",
+               cfg->steps, cfg->start_step, (double)cfg->lr, cfg->save_every,
+               cfg->ckpt_path, cfg->log_path ? cfg->log_path : "(none)");
+        if (nprocs > 1)
+            printf("MPI ranks=%d, examples per update=%d\n", nprocs, nprocs);
+        fflush(stdout);
+    }
+
+    // Sample from indices rank, rank + nprocs, ... so a batch has no duplicates.
+    size_t local_examples = 1 + (ds.num_examples - 1 - (size_t)rank) / (size_t)nprocs;
+    if (nprocs > 1) srand(cfg->seed + 0x9e3779b9u * (unsigned)rank);
 
     float first_loss = -1.0f;
     float last_loss = -1.0f;
     for (int step = 0; step < cfg->steps; step++) {
         int abs_step = cfg->start_step + step;
-        size_t index = (size_t)(rand() % (int)ds.num_examples);
+        size_t index = (size_t)rank + ((size_t)rand() % local_examples) * (size_t)nprocs;
         size_t seq_len = 0;
         if (dataset_example_window(&ds, index, t.max_context, window, &seq_len) != 0) {
-            fprintf(stderr, "failed to sample example %zu\n", index);
-            cleanup_train(window, &g, &rt, &t, &ds, logf);
-            return 1;
+            fprintf(stderr, "rank %d: failed to sample example %zu\n", rank, index);
+            goto done;
         }
 
-        float loss = train_step(&t, &rt, &g, window, seq_len, cfg->lr);
-        if (loss < 0.0f) {
-            fprintf(stderr, "train_step failed at step %d\n", abs_step);
-            cleanup_train(window, &g, &rt, &t, &ds, logf);
-            return 1;
+        float loss = train_gradients(&t, &rt, &g, window, seq_len);
+        if (!isfinite(loss) || loss < 0.0f) {
+            fprintf(stderr, "rank %d: gradient computation failed at step %d\n", rank, abs_step);
+            goto done;
         }
 
+        int report_step = step % 10 == 0 || step == cfg->steps - 1;
+#ifdef USE_MPI
+        if (nprocs > 1) {
+            average_gradients(&g, nprocs);
+            if (report_step || (cfg->log_path && cfg->log_path[0] != '\0')) {
+                float sum_loss = 0.0f;
+                MPI_Reduce(&loss, &sum_loss, 1, MPI_FLOAT, MPI_SUM, 0, MPI_COMM_WORLD);
+                if (rank == 0) loss = sum_loss / (float)nprocs;
+            }
+        }
+#endif
+        sgd_step(&t, &g, cfg->lr);
+
+        if (rank != 0) continue;
         if (step == 0) first_loss = loss;
         last_loss = loss;
 
@@ -461,46 +502,73 @@ static int run_train(const struct app_config *cfg) {
             fprintf(logf, "%d,%.6f,%zu,%zu\n", abs_step, loss, seq_len, index);
             if (step % 10 == 0) fflush(logf);
         }
-
-        if (step % 10 == 0 || step == cfg->steps - 1) {
+        if (report_step) {
             printf("step %5d  loss=%.6f  seq_len=%zu  example=%zu\n",
                    abs_step, loss, seq_len, index);
             fflush(stdout);
         }
 
         int completed = abs_step + 1;
-        int should_save = 0;
-        if (cfg->save_every > 0 && completed % cfg->save_every == 0)
-            should_save = 1;
-        if (step == cfg->steps - 1)
-            should_save = 1;
-
-        if (should_save) {
+        if ((cfg->save_every > 0 && completed % cfg->save_every == 0) ||
+            step == cfg->steps - 1) {
             if (model_save(&t, cfg->ckpt_path) != 0) {
                 fprintf(stderr, "model_save failed at step %d: %s\n",
                         abs_step, cfg->ckpt_path);
-                cleanup_train(window, &g, &rt, &t, &ds, logf);
-                return 1;
+                goto done;
             }
-            printf("saved checkpoint to %s after %d steps\n",
-                   cfg->ckpt_path, completed);
+            printf("saved checkpoint to %s after %d steps\n", cfg->ckpt_path, completed);
             fflush(stdout);
             if (logf != NULL) fflush(logf);
         }
     }
 
-    printf("loss %.6f -> %.6f\n", first_loss, last_loss);
-    fflush(stdout);
-    cleanup_train(window, &g, &rt, &t, &ds, logf);
-    return 0;
+    if (rank == 0) {
+        printf("loss %.6f -> %.6f\n", first_loss, last_loss);
+        if (nprocs > 1)
+            printf("processed %llu training examples in %d updates\n",
+                   (unsigned long long)cfg->steps * (unsigned)nprocs, cfg->steps);
+        fflush(stdout);
+    }
+    rc = 0;
+
+done:
+    if (logf) fclose(logf);
+    free(window);
+    grads_free(&g);
+    runtime_free(&rt);
+    model_free(&t);
+    dataset_free(&ds);
+    return rc;
 }
 
 int main(int argc, char **argv) {
-    struct app_config cfg;
-    int pargc = parse_args(argc, argv, &cfg);
-    if (pargc != 0) return pargc < 0 ? 1 : 0;
+    int rank = 0;
+    int nprocs = 1;
+#ifdef USE_MPI
+    if (MPI_Init(&argc, &argv) != MPI_SUCCESS) return 1;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &nprocs);
+#endif
 
-    srand(cfg.seed);
-    if (cfg.generate) return run_generate(&cfg);
-    return run_train(&cfg);
+    struct app_config cfg;
+    int pargc = parse_args(argc, argv, &cfg, rank == 0);
+    int rc = pargc < 0 ? 1 : 0;
+    if (pargc == 0) {
+        srand(cfg.seed);
+        if (cfg.generate) {
+            if (rank == 0) rc = run_generate(&cfg);
+        } else {
+            rc = run_train(&cfg, rank, nprocs);
+#ifdef USE_MPI
+            // A failed rank must release peers waiting in a collective.
+            if (rc != 0 && nprocs > 1) MPI_Abort(MPI_COMM_WORLD, rc);
+#endif
+        }
+    }
+#ifdef USE_MPI
+    if (pargc == 0 && cfg.generate)
+        MPI_Bcast(&rc, 1, MPI_INT, 0, MPI_COMM_WORLD);
+    MPI_Finalize();
+#endif
+    return rc;
 }

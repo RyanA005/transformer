@@ -5,6 +5,8 @@
 
 struct transformer {
     size_t vocab_size, dim, max_context, num_layers, num_heads;
+    float *weights;               // contiguous checkpoint and transfer payload
+    size_t weight_count;
     float *token_embeddings;       // vocab × dim
     float *position_embeddings;    // max_context × dim
     struct transformer_block *blocks; // num_layers of them
@@ -75,6 +77,10 @@ struct runtime {
     float *dhidden;               // max_seq × (4·dim)
 };
 
+
+/* Allocate tensor storage and set up local pointers without initializing weights. */
+int model_alloc(struct transformer *t, size_t vocab_size, size_t dim,
+    size_t max_context, size_t num_layers, size_t num_heads);
 
 int model_init(struct transformer *t, size_t vocab_size, size_t dim,
     size_t max_context, size_t num_layers, size_t num_heads);

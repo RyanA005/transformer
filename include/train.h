@@ -3,30 +3,8 @@
 
 #include "model.h"
 
-/*
-  grads just mirror transformer weights
-*/
-struct grads_block {
-    float *query_weights;
-    float *key_weights;
-    float *value_weights;
-    float *attn_output_weights;
-    float *attn_norm_gamma;
-    float *attn_norm_beta;
-    float *mlp_norm_gamma;
-    float *mlp_norm_beta;
-    float *mlp_up_weights;
-    float *mlp_down_weights;
-};
-
 struct grads {
-    size_t vocab_size, dim, max_context, num_layers;
-    float *token_embeddings;      // vocab × dim
-    float *position_embeddings;   // max_context × dim
-    float *final_norm_gamma;
-    float *final_norm_beta;
-    float *unembedding_weights;   // dim × vocab
-    struct grads_block *blocks;
+    struct transformer tensors;   // same layout as the model weights
 };
 
 int grads_init(struct grads *g, const struct transformer *t);
@@ -48,6 +26,10 @@ float cross_entropy_next_token(struct runtime *rt, const int *token_ids);
 
 int model_backward(const struct transformer *t, struct runtime *rt,
                    struct grads *g, const int *token_ids);
+
+/* Compute the local loss and gradients without updating the weights. */
+float train_gradients(const struct transformer *t, struct runtime *rt, struct grads *g,
+                      const int *token_ids, size_t seq_len);
 
 // w -= lr * dw  for every weight tensor
 void sgd_step(struct transformer *t, const struct grads *g, float lr);

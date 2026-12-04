@@ -1,4 +1,5 @@
 CC = gcc
+MPICC ?= mpicc
 CFLAGS = -Wall -Wextra -O2 -Iinclude
 LDFLAGS = -lm
 
@@ -6,15 +7,22 @@ SRC = src/main.c src/helpers.c src/model.c src/normalization.c src/train.c src/t
 LIB_SRC = src/helpers.c src/model.c src/normalization.c src/train.c src/tokenizer.c
 PIPELINE_SRC = $(LIB_SRC) src/dataset.c
 BIN = transformer
+MPI_BIN = transformer_mpi
+HEADERS = include/helpers.h include/model.h include/train.h include/tokenizer.h include/hashmap.h include/normalization.h include/dataset.h
 
 TEST_BINS = test/tokenizer_test test/math_test test/overfit_test test/pipeline_test
 
-.PHONY: all clean run test
+.PHONY: all mpi clean run test
 
 all: $(BIN)
 
-$(BIN): $(SRC) include/helpers.h include/model.h include/train.h include/tokenizer.h include/hashmap.h include/normalization.h include/dataset.h
+mpi: $(MPI_BIN)
+
+$(BIN): $(SRC) $(HEADERS)
 	$(CC) $(CFLAGS) -o $@ $(SRC) $(LDFLAGS)
+
+$(MPI_BIN): $(SRC) $(HEADERS)
+	$(MPICC) $(CFLAGS) -DUSE_MPI -o $@ $(SRC) $(LDFLAGS)
 
 run: $(BIN)
 	./$(BIN)
@@ -35,4 +43,4 @@ test/pipeline_test: test/pipeline_test.c $(PIPELINE_SRC) include/dataset.h inclu
 	$(CC) $(CFLAGS) -o $@ test/pipeline_test.c $(PIPELINE_SRC) $(LDFLAGS)
 
 clean:
-	rm -f $(BIN) $(TEST_BINS)
+	rm -f $(BIN) $(MPI_BIN) $(TEST_BINS)

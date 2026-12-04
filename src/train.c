@@ -5,119 +5,25 @@
 #include <stdlib.h>
 #include <string.h>
 
-static float *alloc_zeros(size_t n) {
-    float *p = calloc(n, sizeof(float));
-    return p;
-}
-
 static void zero_n(float *p, size_t n) {
     if (p) memset(p, 0, n * sizeof(float));
 }
 
-static void sgd_buf(float *w, const float *dw, size_t n, float lr) {
-    for (size_t i = 0; i < n; i++) w[i] -= lr * dw[i];
-}
-
 void grads_free(struct grads *g) {
-    if (g == NULL) return;
-    if (g->blocks != NULL) {
-        for (size_t l = 0; l < g->num_layers; l++) {
-            struct grads_block *b = &g->blocks[l];
-            free(b->query_weights);
-            free(b->key_weights);
-            free(b->value_weights);
-            free(b->attn_output_weights);
-            free(b->attn_norm_gamma);
-            free(b->attn_norm_beta);
-            free(b->mlp_norm_gamma);
-            free(b->mlp_norm_beta);
-            free(b->mlp_up_weights);
-            free(b->mlp_down_weights);
-        }
-        free(g->blocks);
-    }
-    free(g->token_embeddings);
-    free(g->position_embeddings);
-    free(g->final_norm_gamma);
-    free(g->final_norm_beta);
-    free(g->unembedding_weights);
-    memset(g, 0, sizeof(*g));
+    if (g != NULL) model_free(&g->tensors);
 }
 
 int grads_init(struct grads *g, const struct transformer *t) {
     if (g == NULL || t == NULL) return -1;
-    memset(g, 0, sizeof(*g));
-
-    g->vocab_size = t->vocab_size;
-    g->dim = t->dim;
-    g->max_context = t->max_context;
-    g->num_layers = t->num_layers;
-
-    size_t dim = t->dim;
-    size_t vocab = t->vocab_size;
-    size_t ctx = t->max_context;
-
-    g->token_embeddings = alloc_zeros(vocab * dim);
-    g->position_embeddings = alloc_zeros(ctx * dim);
-    g->final_norm_gamma = alloc_zeros(dim);
-    g->final_norm_beta = alloc_zeros(dim);
-    g->unembedding_weights = alloc_zeros(dim * vocab);
-    g->blocks = calloc(t->num_layers, sizeof(struct grads_block));
-
-    if (!g->token_embeddings || !g->position_embeddings ||
-        !g->final_norm_gamma || !g->final_norm_beta ||
-        !g->unembedding_weights || !g->blocks) {
-        grads_free(g);
-        return -1;
-    }
-
-    for (size_t l = 0; l < t->num_layers; l++) {
-        struct grads_block *b = &g->blocks[l];
-        b->query_weights = alloc_zeros(dim * dim);
-        b->key_weights = alloc_zeros(dim * dim);
-        b->value_weights = alloc_zeros(dim * dim);
-        b->attn_output_weights = alloc_zeros(dim * dim);
-        b->attn_norm_gamma = alloc_zeros(dim);
-        b->attn_norm_beta = alloc_zeros(dim);
-        b->mlp_norm_gamma = alloc_zeros(dim);
-        b->mlp_norm_beta = alloc_zeros(dim);
-        b->mlp_up_weights = alloc_zeros(dim * 4 * dim);
-        b->mlp_down_weights = alloc_zeros(4 * dim * dim);
-        if (!b->query_weights || !b->key_weights || !b->value_weights ||
-            !b->attn_output_weights || !b->attn_norm_gamma || !b->attn_norm_beta ||
-            !b->mlp_norm_gamma || !b->mlp_norm_beta ||
-            !b->mlp_up_weights || !b->mlp_down_weights) {
-            grads_free(g);
-            return -1;
-        }
-    }
+    g->tensors = (struct transformer){0};
+    if (model_alloc(&g->tensors, t->vocab_size, t->dim, t->max_context,
+                    t->num_layers, t->num_heads) != 0) return -1;
+    grads_zero(g);
     return 0;
 }
 
 void grads_zero(struct grads *g) {
-    size_t dim = g->dim;
-    size_t vocab = g->vocab_size;
-    size_t ctx = g->max_context;
-
-    zero_n(g->token_embeddings, vocab * dim);
-    zero_n(g->position_embeddings, ctx * dim);
-    zero_n(g->final_norm_gamma, dim);
-    zero_n(g->final_norm_beta, dim);
-    zero_n(g->unembedding_weights, dim * vocab);
-
-    for (size_t l = 0; l < g->num_layers; l++) {
-        struct grads_block *b = &g->blocks[l];
-        zero_n(b->query_weights, dim * dim);
-        zero_n(b->key_weights, dim * dim);
-        zero_n(b->value_weights, dim * dim);
-        zero_n(b->attn_output_weights, dim * dim);
-        zero_n(b->attn_norm_gamma, dim);
-        zero_n(b->attn_norm_beta, dim);
-        zero_n(b->mlp_norm_gamma, dim);
-        zero_n(b->mlp_norm_beta, dim);
-        zero_n(b->mlp_up_weights, dim * 4 * dim);
-        zero_n(b->mlp_down_weights, 4 * dim * dim);
-    }
+    zero_n(g->tensors.weights, g->tensors.weight_count);
 }
 
 /*
@@ -270,7 +176,7 @@ float cross_entropy_next_token(struct runtime *rt, const int *token_ids) {
     return loss / (float)n_targets;
 }
 
-static void mlp_backward(const struct transformer_block *b, struct grads_block *gb,
+static void mlp_backward(const struct transformer_block *b, struct transformer_block *gb,
                          struct runtime *rt, size_t layer) {
     size_t seq_len = rt->seq_len;
     size_t dim = rt->dim;
@@ -308,7 +214,7 @@ static void mlp_backward(const struct transformer_block *b, struct grads_block *
     }
 }
 
-static void attention_backward(const struct transformer_block *b, struct grads_block *gb,
+static void attention_backward(const struct transformer_block *b, struct transformer_block *gb,
                                struct runtime *rt, size_t layer, size_t num_heads) {
     size_t seq_len = rt->seq_len;
     size_t dim = rt->dim;
@@ -417,19 +323,19 @@ int model_backward(const struct transformer *t, struct runtime *rt,
 
     // logits = final_normed @ W_unembed
     matmul_backward(rt->final_normed, t->unembedding_weights, rt->dlogits,
-                    rt->dscratch, g->unembedding_weights,
+                    rt->dscratch, g->tensors.unembedding_weights,
                     seq_len, dim, vocab, 0, 1);
 
     // final LN: x is residual after last block (= layer_residuals[last] or residual)
     // After forward, rt->residual still holds the post-last-block state
     layer_norm_backward(rt->residual, rt->dscratch,
                         t->final_norm_gamma,
-                        rt->dresidual, g->final_norm_gamma, g->final_norm_beta,
+                        rt->dresidual, g->tensors.final_norm_gamma, g->tensors.final_norm_beta,
                         seq_len, dim);
 
     for (size_t layer = t->num_layers; layer-- > 0; ) {
-        mlp_backward(&t->blocks[layer], &g->blocks[layer], rt, layer);
-        attention_backward(&t->blocks[layer], &g->blocks[layer], rt, layer, t->num_heads);
+        mlp_backward(&t->blocks[layer], &g->tensors.blocks[layer], rt, layer);
+        attention_backward(&t->blocks[layer], &g->tensors.blocks[layer], rt, layer, t->num_heads);
     }
 
     // token_ids[i]=3 means row 3 of the token embedding table gets that residual grad.
@@ -437,8 +343,8 @@ int model_backward(const struct transformer *t, struct runtime *rt,
         int tid = token_ids[i];
         for (size_t j = 0; j < dim; j++) {
             float d = rt->dresidual[i * dim + j];
-            g->token_embeddings[tid * dim + j] += d;
-            g->position_embeddings[i * dim + j] += d;
+            g->tensors.token_embeddings[tid * dim + j] += d;
+            g->tensors.position_embeddings[i * dim + j] += d;
         }
     }
 
@@ -446,34 +352,12 @@ int model_backward(const struct transformer *t, struct runtime *rt,
 }
 
 void sgd_step(struct transformer *t, const struct grads *g, float lr) {
-    size_t dim = t->dim;
-    size_t vocab = t->vocab_size;
-    size_t ctx = t->max_context;
-
-    sgd_buf(t->token_embeddings, g->token_embeddings, vocab * dim, lr);
-    sgd_buf(t->position_embeddings, g->position_embeddings, ctx * dim, lr);
-    sgd_buf(t->final_norm_gamma, g->final_norm_gamma, dim, lr);
-    sgd_buf(t->final_norm_beta, g->final_norm_beta, dim, lr);
-    sgd_buf(t->unembedding_weights, g->unembedding_weights, dim * vocab, lr);
-
-    for (size_t l = 0; l < t->num_layers; l++) {
-        struct transformer_block *b = &t->blocks[l];
-        struct grads_block *gb = &g->blocks[l];
-        sgd_buf(b->query_weights, gb->query_weights, dim * dim, lr);
-        sgd_buf(b->key_weights, gb->key_weights, dim * dim, lr);
-        sgd_buf(b->value_weights, gb->value_weights, dim * dim, lr);
-        sgd_buf(b->attn_output_weights, gb->attn_output_weights, dim * dim, lr);
-        sgd_buf(b->attn_norm_gamma, gb->attn_norm_gamma, dim, lr);
-        sgd_buf(b->attn_norm_beta, gb->attn_norm_beta, dim, lr);
-        sgd_buf(b->mlp_norm_gamma, gb->mlp_norm_gamma, dim, lr);
-        sgd_buf(b->mlp_norm_beta, gb->mlp_norm_beta, dim, lr);
-        sgd_buf(b->mlp_up_weights, gb->mlp_up_weights, dim * 4 * dim, lr);
-        sgd_buf(b->mlp_down_weights, gb->mlp_down_weights, 4 * dim * dim, lr);
-    }
+    for (size_t i = 0; i < t->weight_count; i++)
+        t->weights[i] -= lr * g->tensors.weights[i];
 }
 
-float train_step(struct transformer *t, struct runtime *rt, struct grads *g,
-                 const int *token_ids, size_t seq_len, float lr) {
+float train_gradients(const struct transformer *t, struct runtime *rt, struct grads *g,
+                      const int *token_ids, size_t seq_len) {
     if (seq_len < 2) return -1.0f;
 
     if (model_forward(t, rt, token_ids, seq_len) != 0) return -1.0f;
@@ -483,7 +367,13 @@ float train_step(struct transformer *t, struct runtime *rt, struct grads *g,
 
     grads_zero(g);
     if (model_backward(t, rt, g, token_ids) != 0) return -1.0f;
-    sgd_step(t, g, lr);
+    return loss;
+}
 
+float train_step(struct transformer *t, struct runtime *rt, struct grads *g,
+                 const int *token_ids, size_t seq_len, float lr) {
+    float loss = train_gradients(t, rt, g, token_ids, seq_len);
+    if (loss < 0.0f) return -1.0f;
+    sgd_step(t, g, lr);
     return loss;
 }
