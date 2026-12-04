@@ -2,6 +2,7 @@
  Dan here
  This is an External hashmap implementation from online that is well maintained
  If you have problems with it, make changes or remove it.
+*/
 /*
    The latest version of this library is available on GitHub;
    https://github.com/sheredom/hashmap.h

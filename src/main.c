@@ -1,3 +1,4 @@
+#include <ctype.h>
 #include <limits.h>
 #include <math.h>
 #include <stdint.h>
@@ -152,22 +153,35 @@ static size_t argmax_f(const float *p, size_t n) {
     return best;
 }
 
-/* Block continuing an exact k-token loop (common failure: \\t.L2\\n repeating). */
+static int token_is_whitespace(const char *token) {
+    if (*token == '\0') return 0;
+    for (; *token; token++)
+        if (!isspace((unsigned char)*token)) return 0;
+    return 1;
+}
+
+/* Block exact loops containing non-whitespace while preserving indentation. */
 static size_t pick_next_token(float *probs, size_t vocab_size,
-                              const int *ids, size_t seq_len) {
-    if (seq_len >= 2 && ids[seq_len - 1] == ids[seq_len - 2])
-        probs[ids[seq_len - 1]] = -1e30f;
+                              const int *ids, size_t seq_len,
+                              char *const *id_to_token) {
+    int last = ids[seq_len - 1];
+    if (seq_len >= 2 && last == ids[seq_len - 2] &&
+        !token_is_whitespace(id_to_token[last]))
+        probs[last] = -1e30f;
 
     for (size_t k = 2; k <= 8 && 2 * k <= seq_len; k++) {
-        int loop = 1;
-        for (size_t i = 0; i < k; i++) {
-            if (ids[seq_len - k + i] != ids[seq_len - 2 * k + i]) {
-                loop = 0;
+        size_t start = seq_len - k;
+        size_t i = 0;
+        while (i < k && ids[start + i] == ids[start - k + i]) i++;
+        if (i < k) continue;
+
+        // The repeated span can be ordinary spaces and tabs in assembly.
+        for (i = 0; i < k; i++) {
+            if (!token_is_whitespace(id_to_token[ids[start + i]])) {
+                probs[ids[start]] = -1e30f;
                 break;
             }
         }
-        if (loop)
-            probs[ids[seq_len - k]] = -1e30f;
     }
     return argmax_f(probs, vocab_size);
 }
@@ -339,7 +353,7 @@ static int run_generate(const struct app_config *cfg) {
             return 1;
         }
         memcpy(probs, rt.probs, t.vocab_size * sizeof(float));
-        size_t next = pick_next_token(probs, t.vocab_size, ids, seq_len);
+        size_t next = pick_next_token(probs, t.vocab_size, ids, seq_len, id_to_token);
         if ((int)next == eos_id) break;
         ids[seq_len++] = (int)next;
         generated++;
