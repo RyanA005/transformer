@@ -13,10 +13,12 @@ make mpi
 mpirun -np 4 ./transformer_mpi --data data --steps 100 --ckpt mpi.ckpt --log data/mpi_loss.csv
 ```
 
-**CUDA vocabulary projection**
+**CUDA matrix multiplication**
 
 The experimental CUDA build uses the from-scratch tiled `matmul_kernel` for
-the final vocabulary projection. Other training operations remain on the CPU.
+the dense matrix multiplications in the forward and backward passes. Layer
+normalization, attention scoring, activations, and optimizer updates remain on
+the CPU.
 
 ```sh
 make cuda-test

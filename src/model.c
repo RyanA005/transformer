@@ -276,8 +276,19 @@ static void embed_tokens(const struct transformer *t, struct runtime *rt,
     }
 }
 
-static void attention_forward(const struct transformer_block *b, struct runtime *rt,
-                              size_t layer, size_t num_heads) {
+static int forward_matmul(float *a, float *b, float *c,
+                          size_t m, size_t k, size_t n) {
+#ifdef USE_GPU_MATMUL
+    return matmul_kernel(a, b, c, m, k, n,
+                         MATMUL_NORMAL, MATMUL_NORMAL, 0);
+#else
+    matmul(a, b, c, m, k, n);
+    return 0;
+#endif
+}
+
+static int attention_forward(const struct transformer_block *b, struct runtime *rt,
+                             size_t layer, size_t num_heads) {
     size_t seq_len = rt->seq_len;
     size_t dim = rt->dim;
     size_t resid_bytes = seq_len * dim * sizeof(float);
@@ -288,9 +299,12 @@ static void attention_forward(const struct transformer_block *b, struct runtime 
     layer_norm(rt->attn_in[layer], rt->attn_normed[layer],
                b->attn_norm_gamma, b->attn_norm_beta, seq_len, dim);
 
-    matmul(rt->attn_normed[layer], b->query_weights, rt->Q[layer], seq_len, dim, dim);
-    matmul(rt->attn_normed[layer], b->key_weights, rt->K[layer], seq_len, dim, dim);
-    matmul(rt->attn_normed[layer], b->value_weights, rt->V[layer], seq_len, dim, dim);
+    if (forward_matmul(rt->attn_normed[layer], b->query_weights,
+                       rt->Q[layer], seq_len, dim, dim) != 0 ||
+        forward_matmul(rt->attn_normed[layer], b->key_weights,
+                       rt->K[layer], seq_len, dim, dim) != 0 ||
+        forward_matmul(rt->attn_normed[layer], b->value_weights,
+                       rt->V[layer], seq_len, dim, dim) != 0) return -1;
 
     size_t head_dim = dim / num_heads;
     float scale = 1.0f / sqrtf((float)head_dim);
@@ -332,15 +346,16 @@ static void attention_forward(const struct transformer_block *b, struct runtime 
         }
     }
 
-    matmul(rt->head_outputs[layer], b->attn_output_weights, rt->attn_update[layer],
-           seq_len, dim, dim);
+    if (forward_matmul(rt->head_outputs[layer], b->attn_output_weights,
+                       rt->attn_update[layer], seq_len, dim, dim) != 0) return -1;
     for (size_t i = 0; i < seq_len * dim; i++) {
         rt->residual[i] += rt->attn_update[layer][i];
     }
+    return 0;
 }
 
-static void mlp_forward(const struct transformer_block *b, struct runtime *rt,
-                        size_t layer) {
+static int mlp_forward(const struct transformer_block *b, struct runtime *rt,
+                       size_t layer) {
     /*
      Why the projections? The up projection widens each token to 4·dim hidden units so the GELU nonlinearity
      has many neurons to work with, which is where the MLP gets its capacity.
@@ -360,20 +375,23 @@ static void mlp_forward(const struct transformer_block *b, struct runtime *rt,
     layer_norm(rt->mlp_in[layer], rt->mlp_normed[layer],
                b->mlp_norm_gamma, b->mlp_norm_beta, seq_len, dim);
 
-    matmul(rt->mlp_normed[layer], b->mlp_up_weights, rt->mlp_pre_gelu[layer],
-           seq_len, dim, hidden_dim);
+    if (forward_matmul(rt->mlp_normed[layer], b->mlp_up_weights,
+                       rt->mlp_pre_gelu[layer], seq_len, dim, hidden_dim) != 0)
+        return -1;
 
     // keep pre-GELU for backward; mlp_hidden is the activated copy
     for (size_t i = 0; i < seq_len * hidden_dim; i++) {
         rt->mlp_hidden[layer][i] = fast_gelu(rt->mlp_pre_gelu[layer][i]);
     }
 
-    matmul(rt->mlp_hidden[layer], b->mlp_down_weights, rt->mlp_post_update[layer],
-           seq_len, hidden_dim, dim);
+    if (forward_matmul(rt->mlp_hidden[layer], b->mlp_down_weights,
+                       rt->mlp_post_update[layer], seq_len, hidden_dim, dim) != 0)
+        return -1;
 
     for (size_t i = 0; i < seq_len * dim; i++) {
         rt->residual[i] += rt->mlp_post_update[layer][i];
     }
+    return 0;
 }
 
 int model_forward(const struct transformer *t, struct runtime *rt,
@@ -389,21 +407,16 @@ int model_forward(const struct transformer *t, struct runtime *rt,
     embed_tokens(t, rt, token_ids, seq_len);
 
     for (size_t layer = 0; layer < t->num_layers; layer++) {
-        attention_forward(&t->blocks[layer], rt, layer, t->num_heads);
-        mlp_forward(&t->blocks[layer], rt, layer);
+        if (attention_forward(&t->blocks[layer], rt, layer, t->num_heads) != 0 ||
+            mlp_forward(&t->blocks[layer], rt, layer) != 0) return -1;
         memcpy(rt->layer_residuals[layer], rt->residual,
                seq_len * t->dim * sizeof(float));
     }
 
     layer_norm(rt->residual, rt->final_normed, t->final_norm_gamma, t->final_norm_beta,
                seq_len, t->dim);
-#ifdef USE_GPU_MATMUL
-    if (matmul_kernel(rt->final_normed, t->unembedding_weights, rt->logits,
-                      seq_len, t->dim, t->vocab_size) != 0) return -1;
-#else
-    matmul(rt->final_normed, t->unembedding_weights, rt->logits,
-           seq_len, t->dim, t->vocab_size);
-#endif
+    if (forward_matmul(rt->final_normed, t->unembedding_weights, rt->logits,
+                       seq_len, t->dim, t->vocab_size) != 0) return -1;
 
     // inference convenience: probs for the last position only
     softmax(rt->logits + (seq_len - 1) * t->vocab_size, rt->probs, t->vocab_size);
