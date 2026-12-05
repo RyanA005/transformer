@@ -13,6 +13,22 @@ make mpi
 mpirun -np 4 ./transformer_mpi --data data --steps 100 --ckpt mpi.ckpt --log data/mpi_loss.csv
 ```
 
+**CUDA matrix multiplication**
+
+The experimental CUDA build uses the from-scratch tiled `matmul_kernel` for
+the dense matrix multiplications in the forward and backward passes. Layer
+normalization, attention scoring, activations, and optimizer updates remain on
+the CPU.
+
+```sh
+make cuda-test
+make cuda-matmul
+./transformer_cuda_matmul --data data --steps 100 --ckpt cuda.ckpt --log data/cuda_loss.csv
+```
+
+The default CUDA architecture is `sm_75`. Override it when building for a
+different GPU, for example `make cuda-matmul CUDA_ARCH=sm_80`.
+
 Each rank reads the same prepared dataset and randomly samples one
 example from its own subset on each update. Provide at least as many examples as ranks.
 Rank 0 initializes or resumes the model and broadcasts its weight buffer. The ranks compute

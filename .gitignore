@@ -1,10 +1,13 @@
 # build output
 transformer
 transformer_mpi
+transformer_cuda_matmul
 /test/tokenizer_test
 /test/math_test
 /test/overfit_test
 /test/pipeline_test
+/test/gpu_matmul_test
+/build/
 *.o
 
 # IDEs
