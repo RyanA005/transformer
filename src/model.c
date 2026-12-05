@@ -9,6 +9,9 @@
 #include <string.h>
 #include "../include/helpers.h"
 #include "../include/normalization.h"
+#ifdef USE_GPU_MATMUL
+#include "../include/gpu_matmul.h"
+#endif
 #include <math.h>
 
 #define MODEL_MAGIC "TRFM"
@@ -394,8 +397,13 @@ int model_forward(const struct transformer *t, struct runtime *rt,
 
     layer_norm(rt->residual, rt->final_normed, t->final_norm_gamma, t->final_norm_beta,
                seq_len, t->dim);
+#ifdef USE_GPU_MATMUL
+    if (matmul_kernel(rt->final_normed, t->unembedding_weights, rt->logits,
+                      seq_len, t->dim, t->vocab_size) != 0) return -1;
+#else
     matmul(rt->final_normed, t->unembedding_weights, rt->logits,
            seq_len, t->dim, t->vocab_size);
+#endif
 
     // inference convenience: probs for the last position only
     softmax(rt->logits + (seq_len - 1) * t->vocab_size, rt->probs, t->vocab_size);

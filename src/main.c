@@ -15,6 +15,9 @@
 #include "model.h"
 #include "tokenizer.h"
 #include "train.h"
+#ifdef USE_GPU_MATMUL
+#include "gpu_matmul.h"
+#endif
 
 struct app_config {
     const char *data_dir;
@@ -583,6 +586,9 @@ int main(int argc, char **argv) {
     if (pargc == 0 && cfg.generate)
         MPI_Bcast(&rc, 1, MPI_INT, 0, MPI_COMM_WORLD);
     MPI_Finalize();
+#endif
+#ifdef USE_GPU_MATMUL
+    matmul_kernel_shutdown();
 #endif
     return rc;
 }
