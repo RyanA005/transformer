@@ -1,5 +1,6 @@
 # build output
 transformer
+transformer_mpi
 /test/tokenizer_test
 /test/math_test
 /test/overfit_test
@@ -13,6 +14,7 @@ transformer
 # training artifacts / checkpoints
 *.bin
 *.ckpt
+archive/
 
 # prepared data
 /data/*
@@ -21,3 +23,6 @@ transformer
 # python
 **/__pycache__/
 *.pyc
+
+# Mac folder config
+.DS_Store
