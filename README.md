@@ -26,7 +26,7 @@ checkpoint saves.
 make cuda-test
 make cuda-step-test
 make cuda-matmul
-./transformer_cuda_matmul --data data --steps 100 --ckpt cuda.ckpt --log data/cuda_loss.csv
+./transformer_cuda_matmul --data data --save-every 10 --steps 100 --ckpt cuda.ckpt --log data/cuda_loss.csv
 ```
 
 `cuda-step-test` trains a tiny model on the CPU path and on the GPU from
