@@ -22,12 +22,26 @@ the loss scalar. Layer norm, attention, GELU, cross entropy, and the SGD
 update all run as kernels; weights sync back to the host only for
 checkpoint saves.
 
+New CUDA runs default to a width of 512, eight transformer layers, eight attention
+heads (64 channels per head), and a 1024-token context. With the 5,152-token vocabulary
+that is 30,983,168 trainable parameters. Each layer contains four attention projections
+and two 4x-width MLP projections, so increasing width adds parameters quadratically.
+
+The GPU pipeline allocates about 807 MiB for the model, gradients, and training buffers
+in float32 at these settings, plus CUDA runtime and kernel overhead. The attention score
+cache alone uses 256 MiB at 1024 tokens and grows quadratically with context. Start with
+a short run on the target GPU to check memory and step time.
+
 ```sh
 make cuda-test
 make cuda-step-test
 make cuda-matmul
-./transformer_cuda_matmul --data data --steps 100 --ckpt cuda.ckpt --log data/cuda_loss.csv
+mkdir -p archive
+./transformer_cuda_matmul --data data --steps 100 --ckpt archive/cuda-31m-smoke.ckpt --log data/cuda-31m-smoke-loss.csv
 ```
+
+The shape flags (`--dim`, `--layers`, `--heads`, and `--context`) override the CUDA
+defaults for fresh runs. A resumed run uses the shape stored in its checkpoint.
 
 `cuda-step-test` trains a tiny model on the CPU path and on the GPU from
 identical weights and checks that losses and updated weights agree.

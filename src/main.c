@@ -65,10 +65,17 @@ static int parse_args(int argc, char **argv, struct app_config *cfg, int report)
     cfg->generate = 0;
     cfg->seed_preamble = 1;
     cfg->lr = 1e-3f;
+#ifdef USE_GPU_MATMUL
+    cfg->dim = 512;
+    cfg->max_context = 1024;
+    cfg->num_layers = 8;
+    cfg->num_heads = 8;
+#else
     cfg->dim = 128;
     cfg->max_context = 512;
     cfg->num_layers = 4;
     cfg->num_heads = 4;
+#endif
     cfg->seed = 1337;
 
     for (int i = 1; i < argc; i++) {
@@ -447,14 +454,21 @@ static int run_train(const struct app_config *cfg, int rank, int nprocs) {
                 rank, t.vocab_size, ds.vocab_size);
         goto done;
     }
-    if (runtime_init(&rt, &t) != 0 || grads_init(&g, &t) != 0) {
-        fprintf(stderr, "rank %d: failed to initialize training buffers\n", rank);
-        goto done;
+    if (rank == 0) {
+        printf("model params=%zu dim=%zu context=%zu layers=%zu heads=%zu\n",
+               t.weight_count, t.dim, t.max_context, t.num_layers, t.num_heads);
+        fflush(stdout);
     }
 
 #ifdef USE_GPU_MATMUL
+    // Device training owns the activation and gradient buffers.
     if (gpu_pipeline_init(&t) != 0) {
         fprintf(stderr, "rank %d: gpu pipeline init failed\n", rank);
+        goto done;
+    }
+#else
+    if (runtime_init(&rt, &t) != 0 || grads_init(&g, &t) != 0) {
+        fprintf(stderr, "rank %d: failed to initialize training buffers\n", rank);
         goto done;
     }
 #endif
