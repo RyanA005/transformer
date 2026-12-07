@@ -2,11 +2,13 @@
 transformer
 transformer_mpi
 transformer_cuda_matmul
+transformer_cuda_mpi
 /test/tokenizer_test
 /test/math_test
 /test/overfit_test
 /test/pipeline_test
 /test/gpu_matmul_test
+/test/gpu_step_test
 /build/
 *.o
 
@@ -29,3 +31,5 @@ archive/
 
 # Mac folder config
 .DS_Store
+
+AGENTS.md

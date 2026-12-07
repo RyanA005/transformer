@@ -1,0 +1,29 @@
+{
+  "source": "/tmp/opencode/merged.jsonl",
+  "num_examples": 49759,
+  "token_count": 40099039,
+  "vocab_size": 5342,
+  "specials": {
+    "<pad>": 0,
+    "<c>": 1,
+    "<asm>": 2,
+    "<eos>": 3
+  },
+  "dtype": {
+    "tokens": "int32",
+    "lengths": "uint32"
+  },
+  "layout": "<c> + tokenize(c) + <asm> + tokenize(asm) + <eos>",
+  "files": {
+    "tokens": "tokens.bin",
+    "lengths": "lengths.bin",
+    "vocab": "vocab.txt"
+  },
+  "length_stats": {
+    "min": 81,
+    "max": 5111,
+    "p50": 683,
+    "p90": 1364,
+    "p99": 2990
+  }
+}
