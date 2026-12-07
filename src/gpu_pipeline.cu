@@ -907,3 +907,13 @@ int gpu_sync_weights(struct transformer *t) {
     }
     return copy_d2h(t->weights, ctx.weights, ctx.weight_count * sizeof(float));
 }
+
+int gpu_export_grads(float *host_out) {
+    if (!ctx.active || host_out == NULL) return -1;
+    return copy_d2h(host_out, ctx.grads, ctx.weight_count * sizeof(float));
+}
+
+int gpu_import_grads(const float *host_in) {
+    if (!ctx.active || host_in == NULL) return -1;
+    return copy_h2d(ctx.grads, host_in, ctx.weight_count * sizeof(float));
+}

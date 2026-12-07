@@ -512,7 +512,21 @@ static int run_train(const struct app_config *cfg, int rank, int nprocs) {
         int report_step = step % 10 == 0 || step == cfg->steps - 1;
 #ifdef USE_MPI
         if (nprocs > 1) {
+#ifdef USE_GPU_MATMUL
+            /* gradients live on the device; bring them to the host for the reduce */
+            if (gpu_pipeline_active() && gpu_export_grads(g.tensors.weights) != 0) {
+                fprintf(stderr, "rank %d: gradient export failed at step %d\n", rank, abs_step);
+                goto done;
+            }
+#endif
             average_gradients(&g, nprocs);
+#ifdef USE_GPU_MATMUL
+            /* write the reduced gradients back into the device pipeline */
+            if (gpu_pipeline_active() && gpu_import_grads(g.tensors.weights) != 0) {
+                fprintf(stderr, "rank %d: gradient import failed at step %d\n", rank, abs_step);
+                goto done;
+            }
+#endif
             if (report_step || (cfg->log_path && cfg->log_path[0] != '\0')) {
                 float sum_loss = 0.0f;
                 MPI_Reduce(&loss, &sum_loss, 1, MPI_FLOAT, MPI_SUM, 0, MPI_COMM_WORLD);

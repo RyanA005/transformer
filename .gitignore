@@ -29,3 +29,5 @@ archive/
 
 # Mac folder config
 .DS_Store
+
+AGENTS.md

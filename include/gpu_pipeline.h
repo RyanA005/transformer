@@ -37,6 +37,11 @@ int gpu_sgd_step(float lr);
 /* copy device weights back into t->weights (for checkpointing) */
 int gpu_sync_weights(struct transformer *t);
 
+/* copy the whole device gradient buffer to/from a host array
+   (for MPI allreduce across ranks) */
+int gpu_export_grads(float *host_out);
+int gpu_import_grads(const float *host_in);
+
 #ifdef __cplusplus
 }
 #endif
