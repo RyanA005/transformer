@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #ifdef USE_MPI
 #include <mpi.h>
@@ -483,7 +484,9 @@ static int run_train(const struct app_config *cfg, int rank, int nprocs) {
 
     float first_loss = -1.0f;
     float last_loss = -1.0f;
+    struct timespec step_start, step_end;
     for (int step = 0; step < cfg->steps; step++) {
+        clock_gettime(CLOCK_MONOTONIC, &step_start);
         int abs_step = cfg->start_step + step;
         size_t index = (size_t)rank + ((size_t)rand() % local_examples) * (size_t)nprocs;
         size_t seq_len = 0;
@@ -510,6 +513,10 @@ static int run_train(const struct app_config *cfg, int rank, int nprocs) {
         }
 #endif
         sgd_step(&t, &g, cfg->lr);
+        clock_gettime(CLOCK_MONOTONIC, &step_end);
+        double step_ms = (step_end.tv_sec - step_start.tv_sec) * 1e3 +
+                         (step_end.tv_nsec - step_start.tv_nsec) / 1e6;
+        double tokens_per_s = seq_len * 1e3 / step_ms;
 
         if (rank != 0) continue;
         if (step == 0) first_loss = loss;
@@ -520,8 +527,8 @@ static int run_train(const struct app_config *cfg, int rank, int nprocs) {
             if (step % 10 == 0) fflush(logf);
         }
         if (report_step) {
-            printf("step %5d  loss=%.6f  seq_len=%zu  example=%zu\n",
-                   abs_step, loss, seq_len, index);
+            printf("step %5d  loss=%.6f  seq_len=%zu  example=%zu  %.1f ms  %.0f tok/s\n",
+                   abs_step, loss, seq_len, index, step_ms, tokens_per_s);
             fflush(stdout);
         }
 
