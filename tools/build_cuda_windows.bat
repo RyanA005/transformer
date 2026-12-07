@@ -4,11 +4,21 @@ rem which can't be linked together on Windows). nvcc compiles everything here,
 rem using MSVC as the host compiler.
 rem
 rem   tools\build_cuda_windows.bat            build transformer_cuda_matmul.exe + GPU tests
-rem   set CUDA_ARCH=sm_86 & tools\build_cuda_windows.bat   another GPU
+rem   set CUDA_ARCH=sm_86 & tools\build_cuda_windows.bat   force an architecture
+rem
+rem Without CUDA_ARCH the architecture comes from the first GPU's compute
+rem capability (7.5 -> sm_75), or sm_75 if nvidia-smi finds no GPU.
 setlocal
 cd /d "%~dp0.."
 
-if "%CUDA_ARCH%"=="" set CUDA_ARCH=sm_75
+if not "%CUDA_ARCH%"=="" goto arch_done
+set "GPU_CC="
+for /f "usebackq delims=" %%a in (`nvidia-smi --query-gpu^=compute_cap --format^=csv^,noheader 2^>nul`) do if not defined GPU_CC set "GPU_CC=%%a"
+if defined GPU_CC set "GPU_CC=%GPU_CC:.=%"
+if defined GPU_CC set "GPU_CC=%GPU_CC: =%"
+if defined GPU_CC (set "CUDA_ARCH=sm_%GPU_CC%") else (set "CUDA_ARCH=sm_75")
+:arch_done
+echo CUDA_ARCH=%CUDA_ARCH%
 
 where cl >nul 2>nul
 if errorlevel 1 (

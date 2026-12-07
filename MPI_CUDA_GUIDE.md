@@ -33,8 +33,9 @@ ssh-copy-id <user>@192.168.1.102   # repeat for each other laptop's LAN IP
 cd ~/transformer && make mpi-cuda
 ```
 
-If your GPU isn't sm_50: `CUDA_ARCH=sm_XX make mpi-cuda`
-(check with `nvidia-smi --query-gpu=compute_cap --format=csv,noheader`).
+The GPU architecture is detected automatically from
+`nvidia-smi --query-gpu=compute_cap --format=csv,noheader` (sm_75 if no GPU
+is found); force one with `make mpi-cuda CUDA_ARCH=sm_XX`.
 
 **5. Same dataset everywhere:**
 
