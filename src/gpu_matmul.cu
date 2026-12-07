@@ -86,16 +86,38 @@ static int ensure_capacity(float **buffer, size_t *capacity, size_t count,
     return 0;
 }
 
+extern "C" int matmul_device(const float *a, const float *b, float *c,
+                             size_t m, size_t k, size_t n,
+                             enum matmul_operation op_a,
+                             enum matmul_operation op_b,
+                             int accumulate) {
+    if (a == NULL || b == NULL || c == NULL || m == 0 || k == 0 || n == 0)
+        return -1;
+    if ((op_a != MATMUL_NORMAL && op_a != MATMUL_TRANSPOSE) ||
+        (op_b != MATMUL_NORMAL && op_b != MATMUL_TRANSPOSE)) return -1;
+    if (m > SIZE_MAX / k || k > SIZE_MAX / n || m > SIZE_MAX / n)
+        return -1;
+
+    size_t grid_x = (n - 1) / TILE_SIZE + 1;
+    size_t grid_y = (m - 1) / TILE_SIZE + 1;
+    if (grid_x > UINT_MAX || grid_y > UINT_MAX) return -1;
+
+    dim3 block(TILE_SIZE, TILE_SIZE);
+    dim3 grid((unsigned int)grid_x, (unsigned int)grid_y);
+    matmul_device_kernel<<<grid, block>>>(
+        a, b, c, m, k, n,
+        op_a == MATMUL_TRANSPOSE, op_b == MATMUL_TRANSPOSE, accumulate != 0);
+    if (report_cuda_error("matmul_device_kernel", cudaGetLastError()) != 0)
+        return -1;
+    return 0;
+}
+
 extern "C" int matmul_kernel(const float *a, const float *b, float *c,
                               size_t m, size_t k, size_t n,
                               enum matmul_operation op_a,
                               enum matmul_operation op_b,
                               int accumulate) {
     if (a == NULL || b == NULL || c == NULL || m == 0 || k == 0 || n == 0)
-        return -1;
-    if ((op_a != MATMUL_NORMAL && op_a != MATMUL_TRANSPOSE) ||
-        (op_b != MATMUL_NORMAL && op_b != MATMUL_TRANSPOSE)) return -1;
-    if (m > SIZE_MAX / k || k > SIZE_MAX / n || m > SIZE_MAX / n)
         return -1;
 
     size_t a_count = m * k;
@@ -104,10 +126,6 @@ extern "C" int matmul_kernel(const float *a, const float *b, float *c,
     if (a_count > SIZE_MAX / sizeof(float) ||
         b_count > SIZE_MAX / sizeof(float) ||
         c_count > SIZE_MAX / sizeof(float)) return -1;
-
-    size_t grid_x = (n - 1) / TILE_SIZE + 1;
-    size_t grid_y = (m - 1) / TILE_SIZE + 1;
-    if (grid_x > UINT_MAX || grid_y > UINT_MAX) return -1;
 
     if (ensure_capacity(&device_a, &device_a_capacity, a_count, "cudaMalloc A") != 0 ||
         ensure_capacity(&device_b, &device_b_capacity, b_count, "cudaMalloc B") != 0 ||
@@ -123,13 +141,8 @@ extern "C" int matmul_kernel(const float *a, const float *b, float *c,
             device_c, c, c_count * sizeof(float), cudaMemcpyHostToDevice)) != 0)
         return -1;
 
-    dim3 block(TILE_SIZE, TILE_SIZE);
-    dim3 grid((unsigned int)grid_x, (unsigned int)grid_y);
-    matmul_device_kernel<<<grid, block>>>(
-        device_a, device_b, device_c, m, k, n,
-        op_a == MATMUL_TRANSPOSE, op_b == MATMUL_TRANSPOSE, accumulate != 0);
-    if (report_cuda_error("matmul_device_kernel", cudaGetLastError()) != 0)
-        return -1;
+    if (matmul_device(device_a, device_b, device_c, m, k, n,
+                      op_a, op_b, accumulate) != 0) return -1;
 
     if (report_cuda_error("cudaMemcpy C", cudaMemcpy(
             c, device_c, c_count * sizeof(float), cudaMemcpyDeviceToHost)) != 0)
