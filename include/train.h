@@ -54,4 +54,26 @@ void adam_free(struct adam_state *a);
 void adam_step(struct transformer *t, struct adam_state *a, struct grads *g,
                float lr, float wd);
 
+/*
+  AdamW state checkpoints. The moments go in a sidecar file next to the
+  model checkpoint (conventionally "<ckpt>.adam") so the model format and
+  older checkpoints are untouched:
+    magic "ADMW", u32 version, u64 weight_count, i64 adam step,
+    i64 training steps completed, then m and v as float32 blobs.
+
+  On the device path the moments live in the GPU pipeline: adam_pull copies
+  them into a->m/a->v before saving, adam_push uploads them after loading.
+  Both are no-ops on the CPU path.
+*/
+int adam_pull(struct adam_state *a);
+int adam_push(const struct adam_state *a);
+
+/* writes path atomically (temp file + rename); returns 0 or -1 */
+int adam_save(const struct adam_state *a, size_t weight_count,
+              long long steps_completed, const char *path);
+
+/* 0 on success, 1 if path does not exist, -1 on a bad or mismatched file */
+int adam_load(struct adam_state *a, size_t weight_count,
+              long long *steps_completed, const char *path);
+
 #endif // TRAIN_H

@@ -32,7 +32,9 @@ int main(void) {
     const size_t vocab = 37, dim = 16, ctx = 24, layers = 2, heads = 2;
     const size_t seq_len = 20;
     const float lr = 0.005f, wd = 0.01f;
-    const int steps = 3;
+    // enum, not const ints, so the arrays below aren't VLAs (MSVC has none)
+    enum { CTX = 24, STEPS = 3 };
+    const int steps = STEPS;
 
     struct transformer cpu_t, gpu_t;
     srand(1234);
@@ -43,7 +45,7 @@ int main(void) {
                   cpu_t.weight_count * sizeof(float)) == 0);
 
     // identical token sequence for every step, both paths
-    int ids[ctx];
+    int ids[CTX];
     random_ids(ids, seq_len, vocab);
 
     // CPU path
@@ -53,7 +55,7 @@ int main(void) {
     assert(runtime_init(&cpu_rt, &cpu_t) == 0);
     assert(grads_init(&cpu_g, &cpu_t) == 0);
     assert(adam_init(&cpu_adam, &cpu_t) == 0);
-    float cpu_loss[steps];
+    float cpu_loss[STEPS];
     memset(cpu_loss, 0, sizeof(cpu_loss));
     for (int s = 0; s < steps; s++) {
         cpu_loss[s] = train_gradients(&cpu_t, &cpu_rt, &cpu_g, ids, seq_len);
@@ -69,7 +71,7 @@ int main(void) {
     assert(gpu_pipeline_init(&gpu_t) == 0);
     assert(adam_init(&gpu_adam, &gpu_t) == 0);
     assert(gpu_adam_init() == 0);
-    float gpu_loss[steps];
+    float gpu_loss[STEPS];
     memset(gpu_loss, 0, sizeof(gpu_loss));
     for (int s = 0; s < steps; s++) {
         gpu_loss[s] = train_gradients(&gpu_t, &gpu_rt, &gpu_g, ids, seq_len);

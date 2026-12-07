@@ -17,6 +17,7 @@ transformer_cuda_matmul
 # training artifacts / checkpoints
 *.bin
 *.ckpt
+*.ckpt.adam
 archive/
 
 # prepared data
@@ -31,3 +32,9 @@ archive/
 .DS_Store
 
 AGENTS.md
+
+# windows build output
+*.exe
+*.exp
+*.lib
+*.obj

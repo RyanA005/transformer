@@ -953,3 +953,21 @@ int gpu_import_grads(const float *host_in) {
     if (!ctx.active || host_in == NULL) return -1;
     return copy_h2d(ctx.grads, host_in, ctx.weight_count * sizeof(float));
 }
+
+int gpu_adam_export(float *m_out, float *v_out, long long *step_out) {
+    if (!ctx.active || !ctx.adam_ready || m_out == NULL || v_out == NULL) return -1;
+    size_t bytes = ctx.weight_count * sizeof(float);
+    if (copy_d2h(m_out, ctx.adam_m, bytes) != 0 || copy_d2h(v_out, ctx.adam_v, bytes) != 0)
+        return -1;
+    if (step_out) *step_out = ctx.adam_step_count;
+    return 0;
+}
+
+int gpu_adam_import(const float *m_in, const float *v_in, long long step) {
+    if (!ctx.active || !ctx.adam_ready || m_in == NULL || v_in == NULL) return -1;
+    size_t bytes = ctx.weight_count * sizeof(float);
+    if (copy_h2d(ctx.adam_m, m_in, bytes) != 0 || copy_h2d(ctx.adam_v, v_in, bytes) != 0)
+        return -1;
+    ctx.adam_step_count = step;
+    return 0;
+}

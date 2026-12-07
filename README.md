@@ -32,8 +32,9 @@ make cuda-matmul
 `cuda-step-test` trains a tiny model on the CPU path and on the GPU from
 identical weights and checks that losses and updated weights agree.
 
-The default CUDA architecture is `sm_75`. Override it when building for a
-different GPU, for example `make cuda-matmul CUDA_ARCH=sm_80`.
+The CUDA architecture is detected from the GPU's compute capability via
+`nvidia-smi` (falling back to `sm_75` when no GPU is found). Override it to
+build for a different GPU, for example `make cuda-matmul CUDA_ARCH=sm_80`.
 
 Each rank reads the same prepared dataset and randomly samples one
 example from its own subset on each update. Provide at least as many examples as ranks.

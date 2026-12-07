@@ -7,6 +7,17 @@
 #include <string.h>
 #include <time.h>
 
+#ifdef _MSC_VER
+// MSVC has no clock_gettime; C11 timespec_get is close enough for step timing.
+#ifndef CLOCK_MONOTONIC
+#define CLOCK_MONOTONIC 1
+#endif
+static int clock_gettime(int clk, struct timespec *ts) {
+    (void)clk;
+    return timespec_get(ts, TIME_UTC) == TIME_UTC ? 0 : -1;
+}
+#endif
+
 #ifdef USE_MPI
 #include <mpi.h>
 #endif
@@ -407,6 +418,65 @@ static void average_gradients(struct grads *g, int nprocs) {
 }
 #endif
 
+/* "<ckpt>.adam": the AdamW moments saved alongside a model checkpoint */
+static char *adam_sidecar_path(const char *ckpt_path) {
+    size_t n = strlen(ckpt_path);
+    char *p = malloc(n + 6);
+    if (p != NULL) {
+        memcpy(p, ckpt_path, n);
+        memcpy(p + n, ".adam", 6);
+    }
+    return p;
+}
+
+/*
+  Restore the AdamW moments saved next to the resume checkpoint. Rank 0 reads
+  the file (on a multi-node run it only exists where the job was launched) and
+  broadcasts it. A missing file is not an error: the moments start at zero,
+  as they did before optimizer state was saved. Returns 0 or -1.
+*/
+static int resume_adam(const struct app_config *cfg, struct adam_state *adam,
+                       size_t weight_count, int rank, int nprocs) {
+    int status = 1;
+    long long saved_steps = -1;
+    if (rank == 0) {
+        char *path = adam_sidecar_path(cfg->resume_path);
+        if (path == NULL) return -1;
+        status = adam_load(adam, weight_count, &saved_steps, path);
+        if (status == 0) {
+            printf("resumed optimizer state %s (adam step %lld, %lld steps completed)\n",
+                   path, adam->step, saved_steps);
+            if (saved_steps != cfg->start_step)
+                printf("warning: optimizer state is from step %lld but --start-step is %d\n",
+                       saved_steps, cfg->start_step);
+        } else if (status == 1) {
+            printf("no optimizer state at %s; AdamW moments start at zero\n", path);
+        } else {
+            fprintf(stderr, "bad optimizer state file %s\n", path);
+        }
+        free(path);
+        fflush(stdout);
+    }
+#ifdef USE_MPI
+    if (nprocs > 1) {
+        MPI_Bcast(&status, 1, MPI_INT, 0, MPI_COMM_WORLD);
+        if (status == 0) {
+            MPI_Bcast(&adam->step, 1, MPI_LONG_LONG, 0, MPI_COMM_WORLD);
+            MPI_Bcast(adam->m, (int)weight_count, MPI_FLOAT, 0, MPI_COMM_WORLD);
+            MPI_Bcast(adam->v, (int)weight_count, MPI_FLOAT, 0, MPI_COMM_WORLD);
+        }
+    }
+#else
+    (void)nprocs;
+#endif
+    if (status < 0) return -1;
+    if (status == 0 && adam_push(adam) != 0) {
+        fprintf(stderr, "rank %d: failed to upload optimizer state\n", rank);
+        return -1;
+    }
+    return 0;
+}
+
 static int run_train(const struct app_config *cfg, int rank, int nprocs) {
     struct dataset ds = {0};
     struct transformer t = {0};
@@ -475,6 +545,8 @@ static int run_train(const struct app_config *cfg, int rank, int nprocs) {
         goto done;
     }
 #endif
+    if (cfg->resume_path && resume_adam(cfg, &adam, t.weight_count, rank, nprocs) != 0)
+        goto done;
 
     window = malloc(t.max_context * sizeof(*window));
     if (window == NULL) {
@@ -586,7 +658,16 @@ static int run_train(const struct app_config *cfg, int rank, int nprocs) {
                         abs_step, cfg->ckpt_path);
                 goto done;
             }
-            printf("saved checkpoint to %s after %d steps\n", cfg->ckpt_path, completed);
+            char *adam_path = adam_sidecar_path(cfg->ckpt_path);
+            if (adam_path == NULL || adam_pull(&adam) != 0 ||
+                adam_save(&adam, t.weight_count, completed, adam_path) != 0) {
+                fprintf(stderr, "optimizer state save failed at step %d: %s\n",
+                        abs_step, adam_path ? adam_path : "(alloc)");
+                free(adam_path);
+                goto done;
+            }
+            free(adam_path);
+            printf("saved checkpoint to %s (+ .adam) after %d steps\n", cfg->ckpt_path, completed);
             fflush(stdout);
             if (logf != NULL) fflush(logf);
         }

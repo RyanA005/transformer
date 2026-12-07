@@ -43,6 +43,10 @@ int gpu_sync_weights(struct transformer *t);
 int gpu_export_grads(float *host_out);
 int gpu_import_grads(const float *host_in);
 
+/* copy the AdamW moments and step count off/onto the device (checkpointing) */
+int gpu_adam_export(float *m_out, float *v_out, long long *step_out);
+int gpu_adam_import(const float *m_in, const float *v_in, long long step);
+
 #ifdef __cplusplus
 }
 #endif

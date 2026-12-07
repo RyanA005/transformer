@@ -3,7 +3,12 @@ MPICC ?= mpicc
 NVCC ?= nvcc
 CFLAGS = -Wall -Wextra -O2 -Iinclude
 LDFLAGS = -lm
-CUDA_ARCH ?= sm_50
+# GPU architecture for nvcc: read from the first GPU's compute capability
+# (7.5 -> sm_75), falling back to sm_75 when nvidia-smi is missing or finds
+# no GPU. Override with `make CUDA_ARCH=sm_XX ...`. Only the CUDA targets
+# expand this, so CPU-only builds never run nvidia-smi.
+DETECT_CUDA_ARCH = $(shell nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -n 1 | tr -d ' .\r' | grep -E '^[0-9]+$$' | sed 's/^/sm_/')
+CUDA_ARCH ?= $(eval CUDA_ARCH := $(or $(DETECT_CUDA_ARCH),sm_75))$(CUDA_ARCH)
 
 SRC = src/main.c src/helpers.c src/model.c src/normalization.c src/train.c src/tokenizer.c src/dataset.c
 LIB_SRC = src/helpers.c src/model.c src/normalization.c src/train.c src/tokenizer.c
@@ -29,7 +34,7 @@ MPI_CUDA_BUILD = build/mpi_cuda
 MPI_CUDA_C_OBJS = $(patsubst src/%.c,$(MPI_CUDA_BUILD)/%.o,$(SRC))
 CUDA_HOME ?= $(patsubst %/bin/nvcc,%,$(shell which $(NVCC)))
 
-TEST_BINS = test/tokenizer_test test/math_test test/overfit_test test/pipeline_test
+TEST_BINS = test/tokenizer_test test/math_test test/overfit_test test/pipeline_test test/adam_resume_test
 
 .PHONY: all mpi cuda-matmul mpi-cuda cuda-test cuda-step-test clean run test
 
@@ -111,6 +116,9 @@ test/math_test: test/math_test.c src/helpers.c include/helpers.h
 
 test/overfit_test: test/overfit_test.c $(LIB_SRC) include/helpers.h include/model.h include/train.h include/normalization.h
 	$(CC) $(CFLAGS) -o $@ test/overfit_test.c $(LIB_SRC) $(LDFLAGS)
+
+test/adam_resume_test: test/adam_resume_test.c $(LIB_SRC) include/helpers.h include/model.h include/train.h include/normalization.h
+	$(CC) $(CFLAGS) -o $@ test/adam_resume_test.c $(LIB_SRC) $(LDFLAGS)
 
 test/pipeline_test: test/pipeline_test.c $(PIPELINE_SRC) include/dataset.h include/helpers.h include/model.h include/train.h include/normalization.h
 	$(CC) $(CFLAGS) -o $@ test/pipeline_test.c $(PIPELINE_SRC) $(LDFLAGS)
