@@ -380,6 +380,68 @@ void sgd_step(struct transformer *t, const struct grads *g, float lr) {
         t->weights[i] -= lr * g->tensors.weights[i];
 }
 
+int adam_init(struct adam_state *a, const struct transformer *t) {
+    if (a == NULL || t == NULL) return -1;
+    memset(a, 0, sizeof(*a));
+    a->m = calloc(t->weight_count, sizeof(float));
+    a->v = calloc(t->weight_count, sizeof(float));
+    if (a->m == NULL || a->v == NULL) {
+        adam_free(a);
+        return -1;
+    }
+    return 0;
+}
+
+void adam_free(struct adam_state *a) {
+    if (a == NULL) return;
+    free(a->m);
+    free(a->v);
+    memset(a, 0, sizeof(*a));
+}
+
+void adam_step(struct transformer *t, struct adam_state *a, struct grads *g, float lr) {
+#ifdef USE_GPU_MATMUL
+    if (gpu_pipeline_active()) {
+        /* moments live in the device pipeline */
+        gpu_adam_step(lr);
+        return;
+    }
+#endif
+    a->step++;
+    float bc1 = 1.0f - powf(ADAM_BETA1, (float)a->step);
+    float bc2 = 1.0f - powf(ADAM_BETA2, (float)a->step);
+    for (size_t i = 0; i < t->weight_count; i++) {
+        float grad = g->tensors.weights[i];
+        a->m[i] = ADAM_BETA1 * a->m[i] + (1.0f - ADAM_BETA1) * grad;
+        a->v[i] = ADAM_BETA2 * a->v[i] + (1.0f - ADAM_BETA2) * grad * grad;
+        float mhat = a->m[i] / bc1;
+        float vhat = a->v[i] / bc2;
+        t->weights[i] -= lr * mhat / (sqrtf(vhat) + ADAM_EPS);
+    }
+}
+
+void clip_grads(const struct transformer *t, struct grads *g, float max_norm) {
+    (void)t; /* the grad buffer carries its own weight_count */
+    if (max_norm <= 0.0f) return;
+#ifdef USE_GPU_MATMUL
+    if (gpu_pipeline_active()) {
+        gpu_clip_grads(max_norm);
+        return;
+    }
+#endif
+    double sum = 0.0;
+    for (size_t i = 0; i < g->tensors.weight_count; i++) {
+        double grad = (double)g->tensors.weights[i];
+        sum += grad * grad;
+    }
+    float norm = (float)sqrt(sum);
+    if (norm > max_norm) {
+        float s = max_norm / norm;
+        for (size_t i = 0; i < g->tensors.weight_count; i++)
+            g->tensors.weights[i] *= s;
+    }
+}
+
 /*
   Clear gradients on whichever side currently holds them: the device mirror
   when the GPU pipeline is active, otherwise the host grads buffer.

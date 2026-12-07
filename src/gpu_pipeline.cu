@@ -85,6 +85,14 @@ struct gpu_ctx {
     float *dhidden;       // max_seq x 4dim (dK and dV live here during attn bwd)
 
     int *token_ids;       // max_seq
+
+    // Adam moments (device), valid after gpu_adam_init
+    float *adam_m;
+    float *adam_v;
+    long long adam_step_count;
+    int adam_ready;
+
+    float *norm;          // scalar scratch for the gradient norm
 };
 
 static struct gpu_ctx ctx;
@@ -475,6 +483,33 @@ __global__ static void scale_kernel(float *g, float s, size_t n) {
     if (i < n) g[i] *= s;
 }
 
+__global__ static void adam_kernel(float *w, const float *g, float *m, float *v,
+                                   float lr, float bc1, float bc2, size_t n) {
+    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float grad = g[i];
+    m[i] = ADAM_BETA1 * m[i] + (1.0f - ADAM_BETA1) * grad;
+    v[i] = ADAM_BETA2 * v[i] + (1.0f - ADAM_BETA2) * grad * grad;
+    float mhat = m[i] / bc1;
+    float vhat = v[i] / bc2;
+    w[i] -= lr * mhat / (sqrtf(vhat) + ADAM_EPS);
+}
+
+/*
+  Sum of squares of the gradients. Each block reduces its slice in shared
+  memory, then adds one partial per block to the scalar.
+*/
+__global__ static void grad_norm_kernel(const float *g, float *out, size_t n) {
+    __shared__ float shared[PIPELINE_THREADS];
+    size_t tid = threadIdx.x;
+    size_t grid_stride = (size_t)gridDim.x * blockDim.x;
+    float partial = 0.0f;
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + tid; i < n; i += grid_stride)
+        partial += g[i] * g[i];
+    float total = block_sum(partial, shared, tid, blockDim.x);
+    if (tid == 0) atomicAdd(out, total);
+}
+
 /* -------------------------------------------------------- orchestration */
 
 static int matmul_backward_device(const float *A, const float *B, const float *dC,
@@ -713,6 +748,9 @@ static void gpu_free_all(void) {
     cudaFree(ctx.dscratch2);
     cudaFree(ctx.dhidden);
     cudaFree(ctx.token_ids);
+    cudaFree(ctx.adam_m);
+    cudaFree(ctx.adam_v);
+    cudaFree(ctx.norm);
     // per-layer groups share one allocation per array; the layer [0] pointer is the base
     if (ctx.attn_in) cudaFree(ctx.attn_in[0]);
     if (ctx.attn_normed) cudaFree(ctx.attn_normed[0]);
@@ -773,6 +811,7 @@ int gpu_pipeline_init(const struct transformer *t) {
         dev_malloc(&ctx.logits, logits_n) != 0 ||
         dev_malloc(&ctx.dlogits, logits_n) != 0 ||
         dev_malloc(&ctx.loss, 1) != 0 ||
+        dev_malloc(&ctx.norm, 1) != 0 ||
         dev_malloc(&ctx.dresidual, resid_n) != 0 ||
         dev_malloc(&ctx.dscratch, resid_n) != 0 ||
         dev_malloc(&ctx.dscratch2, resid_n) != 0 ||
@@ -930,6 +969,50 @@ int gpu_scale_grads(float s) {
     unsigned blocks = (unsigned)((ctx.weight_count + PIPELINE_THREADS - 1) / PIPELINE_THREADS);
     scale_kernel<<<blocks, PIPELINE_THREADS>>>(ctx.grads, s, ctx.weight_count);
     return check_kernel("scale_kernel");
+}
+
+int gpu_adam_init(void) {
+    if (!ctx.active) return -1;
+    if (ctx.adam_ready) return 0;
+    if (dev_malloc(&ctx.adam_m, ctx.weight_count) != 0 ||
+        dev_malloc(&ctx.adam_v, ctx.weight_count) != 0 ||
+        dev_zero(ctx.adam_m, ctx.weight_count) != 0 ||
+        dev_zero(ctx.adam_v, ctx.weight_count) != 0) {
+        fprintf(stderr, "gpu_pipeline: adam init failed\n");
+        return -1;
+    }
+    ctx.adam_step_count = 0;
+    ctx.adam_ready = 1;
+    return 0;
+}
+
+int gpu_adam_step(float lr) {
+    if (!ctx.active || !ctx.adam_ready) return -1;
+    ctx.adam_step_count++;
+    float bc1 = 1.0f - powf(ADAM_BETA1, (float)ctx.adam_step_count);
+    float bc2 = 1.0f - powf(ADAM_BETA2, (float)ctx.adam_step_count);
+    unsigned blocks = (unsigned)((ctx.weight_count + PIPELINE_THREADS - 1) / PIPELINE_THREADS);
+    adam_kernel<<<blocks, PIPELINE_THREADS>>>(
+        ctx.weights, ctx.grads, ctx.adam_m, ctx.adam_v,
+        lr, bc1, bc2, ctx.weight_count);
+    return check_kernel("adam_kernel");
+}
+
+int gpu_clip_grads(float max_norm) {
+    if (!ctx.active) return -1;
+    if (max_norm <= 0.0f) return 0;
+    if (dev_zero(ctx.norm, 1) != 0) return -1;
+    unsigned blocks = (unsigned)((ctx.weight_count + PIPELINE_THREADS - 1) / PIPELINE_THREADS);
+    grad_norm_kernel<<<blocks, PIPELINE_THREADS>>>(ctx.grads, ctx.norm, ctx.weight_count);
+    if (check_kernel("grad_norm_kernel") != 0) return -1;
+
+    float sum_sq = -1.0f;
+    if (copy_d2h(&sum_sq, ctx.norm, sizeof(float)) != 0) return -1;
+    if (!isfinite(sum_sq) || sum_sq < 0.0f) return -1;
+    float norm = sqrtf(sum_sq);
+    if (norm > max_norm)
+        return gpu_scale_grads(max_norm / norm);
+    return 0;
 }
 
 int gpu_sgd_step(float lr) {

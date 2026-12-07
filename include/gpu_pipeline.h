@@ -47,6 +47,13 @@ int gpu_sync_weights(struct transformer *t);
 struct grads;
 int gpu_sync_grads(struct grads *g);
 
+/* Adam on the device (moments live in the pipeline, initialized to zero) */
+int gpu_adam_init(void);
+int gpu_adam_step(float lr);
+
+/* scale device gradients so their global norm is at most max_norm */
+int gpu_clip_grads(float max_norm);
+
 #ifdef __cplusplus
 }
 #endif

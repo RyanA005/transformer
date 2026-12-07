@@ -32,6 +32,11 @@ make cuda-matmul
 `cuda-step-test` trains a tiny model on the CPU path and on the GPU from
 identical weights and checks that losses and updated weights agree.
 
+Training flags that work with either build: `--batch N` averages gradients
+over N examples per update, `--opt adam` switches from SGD to Adam
+(`--warmup N --min-lr F` shape the learning rate: linear warmup then cosine
+decay), and `--clip F` caps the global gradient norm.
+
 The default CUDA architecture is `sm_75`. Override it when building for a
 different GPU, for example `make cuda-matmul CUDA_ARCH=sm_80`.
 

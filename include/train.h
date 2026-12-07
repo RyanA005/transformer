@@ -48,6 +48,34 @@ void scale_grads(const struct transformer *t, struct grads *g, float s);
 // w -= lr * dw  for every weight tensor
 void sgd_step(struct transformer *t, const struct grads *g, float lr);
 
+/* Adam hyperparameters, shared by the CPU and device implementations */
+#define ADAM_BETA1 0.9f
+#define ADAM_BETA2 0.95f
+#define ADAM_EPS 1e-8f
+
+/*
+  Adam optimizer state. m/v are host moment buffers (weight_count each);
+  on the device path the moments live in the GPU pipeline instead and the
+  host buffers are simply unused. Moments are not saved in checkpoints:
+  resuming restarts them at zero.
+*/
+struct adam_state {
+    float *m, *v;
+    long long step;
+};
+
+int adam_init(struct adam_state *a, const struct transformer *t);
+void adam_free(struct adam_state *a);
+
+/* one Adam update: w -= lr * mhat / (sqrt(vhat) + eps) */
+void adam_step(struct transformer *t, struct adam_state *a, struct grads *g, float lr);
+
+/*
+  Scale gradients so their global norm is at most max_norm (no-op when
+  max_norm <= 0).
+*/
+void clip_grads(const struct transformer *t, struct grads *g, float max_norm);
+
 /*
   training step: forward -> loss -> zero grads -> backward -> sgd
   returns loss, or -1.0f (error)

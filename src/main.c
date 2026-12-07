@@ -35,6 +35,10 @@ struct app_config {
     int seed_preamble; /* default on: inject universal asm header after <asm> */
     int batch;         /* examples per update; grads are averaged over them */
     float lr;
+    int opt_adam;      /* 0 = sgd, 1 = adam */
+    float clip;        /* max grad norm; 0 = off */
+    int warmup;        /* linear lr warmup steps; 0 = off */
+    float min_lr;      /* cosine decay floor */
     size_t dim;
     size_t max_context;
     size_t num_layers;
@@ -46,7 +50,8 @@ static void usage(const char *argv0) {
     fprintf(stderr,
             "usage:\n"
             "  train:  %s [--data DIR] [--steps N] [--start-step N] [--resume CKPT]\n"
-            "          [--lr F] [--batch N] [--dim N] [--context N] [--layers N]\n"
+            "          [--lr F] [--min-lr F] [--warmup N] [--opt sgd|adam]\n"
+            "          [--clip F] [--batch N] [--dim N] [--context N] [--layers N]\n"
             "          [--heads N] [--ckpt PATH] [--save-every N] [--log PATH] [--seed N]\n"
             "  infer:  %s --generate [--ckpt PATH] [--data DIR] [--prompt TEXT]\n"
             "          [--max-new N] [--no-preamble]\n",
@@ -67,6 +72,10 @@ static int parse_args(int argc, char **argv, struct app_config *cfg, int report)
     cfg->seed_preamble = 1;
     cfg->batch = 1;
     cfg->lr = 1e-3f;
+    cfg->opt_adam = 0;
+    cfg->clip = 0.0f;
+    cfg->warmup = 0;
+    cfg->min_lr = 0.0f;
     cfg->dim = 128;
     cfg->max_context = 512;
     cfg->num_layers = 4;
@@ -102,6 +111,20 @@ static int parse_args(int argc, char **argv, struct app_config *cfg, int report)
             cfg->max_new_tokens = atoi(val); i++;
         } else if (strcmp(arg, "--lr") == 0 && val) {
             cfg->lr = strtof(val, NULL); i++;
+        } else if (strcmp(arg, "--opt") == 0 && val) {
+            if (strcmp(val, "adam") == 0) cfg->opt_adam = 1;
+            else if (strcmp(val, "sgd") == 0) cfg->opt_adam = 0;
+            else {
+                if (report) fprintf(stderr, "unknown --opt: %s\n", val);
+                return -1;
+            }
+            i++;
+        } else if (strcmp(arg, "--clip") == 0 && val) {
+            cfg->clip = strtof(val, NULL); i++;
+        } else if (strcmp(arg, "--warmup") == 0 && val) {
+            cfg->warmup = atoi(val); i++;
+        } else if (strcmp(arg, "--min-lr") == 0 && val) {
+            cfg->min_lr = strtof(val, NULL); i++;
         } else if (strcmp(arg, "--dim") == 0 && val) {
             cfg->dim = (size_t)atoi(val); i++;
         } else if (strcmp(arg, "--context") == 0 && val) {
@@ -133,7 +156,8 @@ static int parse_args(int argc, char **argv, struct app_config *cfg, int report)
     }
 
     if (cfg->steps < 1 || cfg->start_step < 0 || cfg->lr <= 0.0f ||
-        cfg->batch < 1 ||
+        cfg->batch < 1 || cfg->clip < 0.0f || cfg->warmup < 0 ||
+        cfg->min_lr < 0.0f ||
         cfg->save_every < 0 || cfg->start_step > INT_MAX - cfg->steps) {
         if (report) fprintf(stderr, "invalid training config\n");
         return -1;
@@ -408,11 +432,30 @@ static void average_gradients(struct grads *g, int nprocs) {
 }
 #endif
 
+/*
+  Linear warmup to --lr over --warmup steps, then cosine decay to --min-lr
+  over the remaining run. Pure host math; the optimizer just takes lr_t.
+*/
+static float lr_schedule(const struct app_config *cfg, int abs_step) {
+    float base = cfg->lr;
+    int total = cfg->start_step + cfg->steps;
+    int warm = cfg->warmup;
+    if (warm > 0 && abs_step < warm)
+        return base * (float)(abs_step + 1) / (float)warm;
+    if (total <= warm) return base;
+    float progress = (float)(abs_step - warm) / (float)(total - warm);
+    if (progress < 0.0f) progress = 0.0f;
+    if (progress > 1.0f) progress = 1.0f;
+    return cfg->min_lr + 0.5f * (base - cfg->min_lr) *
+           (1.0f + cosf(3.14159265358979f * progress));
+}
+
 static int run_train(const struct app_config *cfg, int rank, int nprocs) {
     struct dataset ds = {0};
     struct transformer t = {0};
     struct runtime rt = {0};
     struct grads g = {0};
+    struct adam_state adam = {0};
     int *window = NULL;
     FILE *logf = NULL;
     int rc = 1;
@@ -463,6 +506,19 @@ static int run_train(const struct app_config *cfg, int rank, int nprocs) {
         goto done;
     }
 #endif
+    if (cfg->opt_adam) {
+        if (adam_init(&adam, &t) != 0) {
+            fprintf(stderr, "rank %d: adam init failed\n", rank);
+            goto done;
+        }
+#ifdef USE_GPU_MATMUL
+        /* device moments live in the pipeline */
+        if (gpu_pipeline_active() && gpu_adam_init() != 0) {
+            fprintf(stderr, "rank %d: device adam init failed\n", rank);
+            goto done;
+        }
+#endif
+    }
 
     window = malloc(t.max_context * sizeof(*window));
     if (window == NULL) {
@@ -483,9 +539,11 @@ static int run_train(const struct app_config *cfg, int rank, int nprocs) {
     }
 
     if (rank == 0) {
-        printf("training steps=%d start_step=%d lr=%g save_every=%d ckpt=%s log=%s\n",
-               cfg->steps, cfg->start_step, (double)cfg->lr, cfg->save_every,
-               cfg->ckpt_path, cfg->log_path ? cfg->log_path : "(none)");
+        printf("training steps=%d start_step=%d lr=%g opt=%s clip=%g warmup=%d batch=%d "
+               "save_every=%d ckpt=%s log=%s\n",
+               cfg->steps, cfg->start_step, (double)cfg->lr,
+               cfg->opt_adam ? "adam" : "sgd", (double)cfg->clip, cfg->warmup, cfg->batch,
+               cfg->save_every, cfg->ckpt_path, cfg->log_path ? cfg->log_path : "(none)");
         if (nprocs > 1)
             printf("MPI ranks=%d, examples per update=%d\n", nprocs, nprocs);
         fflush(stdout);
@@ -531,6 +589,7 @@ static int run_train(const struct app_config *cfg, int rank, int nprocs) {
         }
         scale_grads(&t, &g, 1.0f / (float)cfg->batch);
         float loss = batch_loss / (float)cfg->batch;
+        float lr = lr_schedule(cfg, abs_step);
 
         int report_step = step % 10 == 0 || step == cfg->steps - 1;
 #ifdef USE_MPI
@@ -543,7 +602,11 @@ static int run_train(const struct app_config *cfg, int rank, int nprocs) {
             }
         }
 #endif
-        sgd_step(&t, &g, cfg->lr);
+        clip_grads(&t, &g, cfg->clip);
+        if (cfg->opt_adam)
+            adam_step(&t, &adam, &g, lr);
+        else
+            sgd_step(&t, &g, lr);
         clock_gettime(CLOCK_MONOTONIC, &step_end);
         double step_ms = (step_end.tv_sec - step_start.tv_sec) * 1e3 +
                          (step_end.tv_nsec - step_start.tv_nsec) / 1e6;
@@ -558,8 +621,9 @@ static int run_train(const struct app_config *cfg, int rank, int nprocs) {
             if (step % 10 == 0) fflush(logf);
         }
         if (report_step) {
-            printf("step %5d  loss=%.6f  batch=%d  tokens=%zu  example=%zu  %.1f ms  %.0f tok/s\n",
-                   abs_step, loss, cfg->batch, batch_tokens, last_index, step_ms, tokens_per_s);
+            printf("step %5d  loss=%.6f  lr=%.2e  batch=%d  tokens=%zu  example=%zu  %.1f ms  %.0f tok/s\n",
+                   abs_step, loss, (double)lr, cfg->batch, batch_tokens, last_index,
+                   step_ms, tokens_per_s);
             fflush(stdout);
         }
 
@@ -596,6 +660,7 @@ static int run_train(const struct app_config *cfg, int rank, int nprocs) {
 done:
     if (logf) fclose(logf);
     free(window);
+    adam_free(&adam);
 #ifdef USE_GPU_MATMUL
     gpu_pipeline_shutdown();
 #endif

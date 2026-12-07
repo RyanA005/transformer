@@ -199,6 +199,68 @@ int main(void) {
            mismatches, worst);
     assert(mismatches == 0);
 
+    grads_free(&cpu_g);
+    runtime_free(&cpu_rt);
+    model_free(&cpu_t);
+    model_free(&gpu_t);
+    gpu_pipeline_shutdown();
+
+    /*
+      Adam + clip parity: two single-example updates with the full
+      zero -> accumulate -> clip -> adam_step sequence, batch 1.
+      CPU side first: the device pipeline must not be active yet.
+    */
+    srand(9876);
+    assert(model_init(&cpu_t, vocab, dim, ctx, layers, heads) == 0);
+    srand(9876);
+    assert(model_init(&gpu_t, vocab, dim, ctx, layers, heads) == 0);
+    assert(memcmp(cpu_t.weights, gpu_t.weights,
+                  cpu_t.weight_count * sizeof(float)) == 0);
+
+    int adam_ids[ctx];
+    random_ids(adam_ids, seq_len, vocab);
+
+    struct adam_state cpu_adam, gpu_adam;
+    float cpu_adam_loss = 0.0f, gpu_adam_loss = 0.0f;
+    assert(adam_init(&cpu_adam, &cpu_t) == 0);
+    assert(runtime_init(&cpu_rt, &cpu_t) == 0);
+    assert(grads_init(&cpu_g, &cpu_t) == 0);
+    for (int s = 0; s < 2; s++) {
+        zero_grads(&cpu_t, &cpu_g);
+        cpu_adam_loss = train_accumulate(&cpu_t, &cpu_rt, &cpu_g, adam_ids, seq_len);
+        clip_grads(&cpu_t, &cpu_g, 1.0f);
+        adam_step(&cpu_t, &cpu_adam, &cpu_g, 3e-4f);
+    }
+
+    assert(adam_init(&gpu_adam, &gpu_t) == 0);
+    assert(runtime_init(&gpu_rt, &gpu_t) == 0);
+    assert(grads_init(&gpu_g, &gpu_t) == 0);
+    assert(gpu_pipeline_init(&gpu_t) == 0);
+    assert(gpu_adam_init() == 0);
+    for (int s = 0; s < 2; s++) {
+        zero_grads(&gpu_t, &gpu_g);
+        gpu_adam_loss = train_accumulate(&gpu_t, &gpu_rt, &gpu_g, adam_ids, seq_len);
+        clip_grads(&gpu_t, &gpu_g, 1.0f);
+        adam_step(&gpu_t, &gpu_adam, &gpu_g, 3e-4f);
+    }
+    assert(gpu_sync_weights(&gpu_t) == 0);
+
+    printf("adam loss cpu=%.6f gpu=%.6f\n", cpu_adam_loss, gpu_adam_loss);
+    assert(nearly_equal(cpu_adam_loss, gpu_adam_loss));
+    mismatches = 0;
+    worst = 0.0f;
+    for (size_t i = 0; i < cpu_t.weight_count; i++) {
+        float a = cpu_t.weights[i], b = gpu_t.weights[i];
+        if (!nearly_equal(a, b)) mismatches++;
+        float diff = fabsf(a - b) / fmaxf(1.0f, fmaxf(fabsf(a), fabsf(b)));
+        if (diff > worst) worst = diff;
+    }
+    printf("adam weights: %zu mismatches, worst relative diff %.2e\n",
+           mismatches, worst);
+    assert(mismatches == 0);
+
+    adam_free(&cpu_adam);
+    adam_free(&gpu_adam);
     gpu_pipeline_shutdown();
     grads_free(&cpu_g);
     grads_free(&gpu_g);
