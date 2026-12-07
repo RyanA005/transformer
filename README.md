@@ -13,6 +13,28 @@ make mpi
 mpirun -np 4 ./transformer_mpi --data data --steps 100 --ckpt mpi.ckpt --log data/mpi_loss.csv
 ```
 
+**CUDA training**
+
+The CUDA build runs the whole training step on the GPU. Weights, gradients,
+and all forward/backward activations stay resident in a device-side mirror
+(`src/gpu_pipeline.cu`), so the host only uploads token ids and downloads
+the loss scalar. Layer norm, attention, GELU, cross entropy, and the SGD
+update all run as kernels; weights sync back to the host only for
+checkpoint saves.
+
+```sh
+make cuda-test
+make cuda-step-test
+make cuda-matmul
+./transformer_cuda_matmul --data data --steps 100 --ckpt cuda.ckpt --log data/cuda_loss.csv
+```
+
+`cuda-step-test` trains a tiny model on the CPU path and on the GPU from
+identical weights and checks that losses and updated weights agree.
+
+The default CUDA architecture is `sm_75`. Override it when building for a
+different GPU, for example `make cuda-matmul CUDA_ARCH=sm_80`.
+
 Each rank reads the same prepared dataset and randomly samples one
 example from its own subset on each update. Provide at least as many examples as ranks.
 Rank 0 initializes or resumes the model and broadcasts its weight buffer. The ranks compute

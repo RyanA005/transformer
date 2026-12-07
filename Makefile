@@ -1,28 +1,85 @@
 CC = gcc
 MPICC ?= mpicc
+NVCC ?= nvcc
 CFLAGS = -Wall -Wextra -O2 -Iinclude
 LDFLAGS = -lm
+CUDA_ARCH ?= sm_75
 
 SRC = src/main.c src/helpers.c src/model.c src/normalization.c src/train.c src/tokenizer.c src/dataset.c
 LIB_SRC = src/helpers.c src/model.c src/normalization.c src/train.c src/tokenizer.c
 PIPELINE_SRC = $(LIB_SRC) src/dataset.c
 BIN = transformer
 MPI_BIN = transformer_mpi
+CUDA_BIN = transformer_cuda_matmul
 HEADERS = include/helpers.h include/model.h include/train.h include/tokenizer.h include/hashmap.h include/normalization.h include/dataset.h
+
+CUDA_BUILD = build/cuda
+CUDA_C_OBJS = $(patsubst src/%.c,$(CUDA_BUILD)/%.o,$(SRC))
+CUDA_KERNEL_OBJ = $(CUDA_BUILD)/gpu_matmul.o
+CUDA_PIPELINE_OBJ = $(CUDA_BUILD)/gpu_pipeline.o
+CUDA_TEST_OBJ = $(CUDA_BUILD)/gpu_matmul_test.o
+CUDA_TEST_HELPERS_OBJ = $(CUDA_BUILD)/test_helpers.o
+CUDA_TEST_BIN = test/gpu_matmul_test
+CUDA_STEP_TEST_OBJ = $(CUDA_BUILD)/gpu_step_test.o
+CUDA_STEP_TEST_BIN = test/gpu_step_test
 
 TEST_BINS = test/tokenizer_test test/math_test test/overfit_test test/pipeline_test
 
-.PHONY: all mpi clean run test
+.PHONY: all mpi cuda-matmul cuda-test cuda-step-test clean run test
 
 all: $(BIN)
 
 mpi: $(MPI_BIN)
+
+cuda-matmul: $(CUDA_BIN)
+
+cuda-test: $(CUDA_TEST_BIN)
+	./$(CUDA_TEST_BIN)
+
+cuda-step-test: $(CUDA_STEP_TEST_BIN)
+	./$(CUDA_STEP_TEST_BIN)
 
 $(BIN): $(SRC) $(HEADERS)
 	$(CC) $(CFLAGS) -o $@ $(SRC) $(LDFLAGS)
 
 $(MPI_BIN): $(SRC) $(HEADERS)
 	$(MPICC) $(CFLAGS) -DUSE_MPI -o $@ $(SRC) $(LDFLAGS)
+
+$(CUDA_BIN): $(CUDA_C_OBJS) $(CUDA_KERNEL_OBJ) $(CUDA_PIPELINE_OBJ)
+	$(NVCC) -o $@ $^ $(LDFLAGS)
+
+$(CUDA_BUILD)/%.o: src/%.c $(HEADERS) include/gpu_matmul.h
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -DUSE_GPU_MATMUL -c $< -o $@
+
+$(CUDA_KERNEL_OBJ): src/gpu_matmul.cu include/gpu_matmul.h
+	@mkdir -p $(dir $@)
+	$(NVCC) -O2 -arch=$(CUDA_ARCH) -Iinclude -c $< -o $@
+
+$(CUDA_PIPELINE_OBJ): src/gpu_pipeline.cu include/gpu_pipeline.h include/gpu_matmul.h include/model.h
+	@mkdir -p $(dir $@)
+	$(NVCC) -O2 -arch=$(CUDA_ARCH) -Iinclude -c $< -o $@
+
+$(CUDA_TEST_OBJ): test/gpu_matmul_test.c include/gpu_matmul.h include/helpers.h
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(CUDA_TEST_HELPERS_OBJ): src/helpers.c include/helpers.h
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(CUDA_TEST_BIN): $(CUDA_TEST_OBJ) $(CUDA_TEST_HELPERS_OBJ) $(CUDA_KERNEL_OBJ)
+	$(NVCC) -o $@ $^ $(LDFLAGS)
+
+$(CUDA_STEP_TEST_OBJ): test/gpu_step_test.c include/model.h include/train.h include/gpu_pipeline.h include/gpu_matmul.h
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -DUSE_GPU_MATMUL -c $< -o $@
+
+# one train step on CPU vs the device pipeline, starting from identical weights
+$(CUDA_STEP_TEST_BIN): $(CUDA_STEP_TEST_OBJ) $(CUDA_TEST_HELPERS_OBJ) \
+                       $(CUDA_BUILD)/model.o $(CUDA_BUILD)/normalization.o \
+                       $(CUDA_BUILD)/train.o $(CUDA_KERNEL_OBJ) $(CUDA_PIPELINE_OBJ)
+	$(NVCC) -o $@ $^ $(LDFLAGS)
 
 run: $(BIN)
 	./$(BIN)
@@ -43,4 +100,5 @@ test/pipeline_test: test/pipeline_test.c $(PIPELINE_SRC) include/dataset.h inclu
 	$(CC) $(CFLAGS) -o $@ test/pipeline_test.c $(PIPELINE_SRC) $(LDFLAGS)
 
 clean:
-	rm -f $(BIN) $(MPI_BIN) $(TEST_BINS)
+	rm -f $(BIN) $(MPI_BIN) $(CUDA_BIN) $(TEST_BINS) $(CUDA_TEST_BIN) $(CUDA_STEP_TEST_BIN)
+	rm -rf $(CUDA_BUILD)

@@ -1,5 +1,9 @@
 #include "../include/train.h"
 #include "../include/helpers.h"
+#ifdef USE_GPU_MATMUL
+#include "../include/gpu_matmul.h"
+#include "../include/gpu_pipeline.h"
+#endif
 
 #include <math.h>
 #include <stdlib.h>
@@ -36,10 +40,18 @@ void grads_zero(struct grads *g) {
 
   accumulate=1 means += into dA/dB
 */
-static void matmul_backward(const float *A, const float *B, const float *dC,
-                            float *dA, float *dB,
-                            size_t M, size_t K, size_t N,
-                            int accumulate_dA, int accumulate_dB) {
+static int matmul_backward(const float *A, const float *B, const float *dC,
+                           float *dA, float *dB,
+                           size_t M, size_t K, size_t N,
+                           int accumulate_dA, int accumulate_dB) {
+#ifdef USE_GPU_MATMUL
+    if (dA != NULL && matmul_kernel(dC, B, dA, M, N, K,
+                                    MATMUL_NORMAL, MATMUL_TRANSPOSE,
+                                    accumulate_dA) != 0) return -1;
+    if (dB != NULL && matmul_kernel(A, dC, dB, K, M, N,
+                                    MATMUL_TRANSPOSE, MATMUL_NORMAL,
+                                    accumulate_dB) != 0) return -1;
+#else
     if (dA != NULL) {
         if (!accumulate_dA) zero_n(dA, M * K);
         for (size_t i = 0; i < M; i++) {
@@ -64,6 +76,8 @@ static void matmul_backward(const float *A, const float *B, const float *dC,
             }
         }
     }
+#endif
+    return 0;
 }
 
 /*
@@ -176,8 +190,8 @@ float cross_entropy_next_token(struct runtime *rt, const int *token_ids) {
     return loss / (float)n_targets;
 }
 
-static void mlp_backward(const struct transformer_block *b, struct transformer_block *gb,
-                         struct runtime *rt, size_t layer) {
+static int mlp_backward(const struct transformer_block *b, struct transformer_block *gb,
+                        struct runtime *rt, size_t layer) {
     size_t seq_len = rt->seq_len;
     size_t dim = rt->dim;
     size_t hidden_dim = 4 * dim;
@@ -188,9 +202,9 @@ static void mlp_backward(const struct transformer_block *b, struct transformer_b
     */
     // d_down_out is rt->dresidual flowing into the down-proj output
     // mlp_post = hidden @ W_down
-    matmul_backward(rt->mlp_hidden[layer], b->mlp_down_weights, rt->dresidual,
-                    rt->dhidden, gb->mlp_down_weights,
-                    seq_len, hidden_dim, dim, 0, 1);
+    if (matmul_backward(rt->mlp_hidden[layer], b->mlp_down_weights, rt->dresidual,
+                        rt->dhidden, gb->mlp_down_weights,
+                        seq_len, hidden_dim, dim, 0, 1) != 0) return -1;
 
     // GELU' elementwise: dpre = dhidden * gelu'(pre)
     for (size_t i = 0; i < seq_len * hidden_dim; i++) {
@@ -198,9 +212,9 @@ static void mlp_backward(const struct transformer_block *b, struct transformer_b
     }
 
     // pre = normed @ W_up  -> d_normed into dscratch, accumulate W_up grads
-    matmul_backward(rt->mlp_normed[layer], b->mlp_up_weights, rt->dhidden,
-                    rt->dscratch, gb->mlp_up_weights,
-                    seq_len, dim, hidden_dim, 0, 1);
+    if (matmul_backward(rt->mlp_normed[layer], b->mlp_up_weights, rt->dhidden,
+                        rt->dscratch, gb->mlp_up_weights,
+                        seq_len, dim, hidden_dim, 0, 1) != 0) return -1;
 
     // LN backward: dout=dscratch, x=mlp_in -> dx into dscratch2
     layer_norm_backward(rt->mlp_in[layer], rt->dscratch,
@@ -212,10 +226,11 @@ static void mlp_backward(const struct transformer_block *b, struct transformer_b
     for (size_t i = 0; i < seq_len * dim; i++) {
         rt->dresidual[i] += rt->dscratch2[i];
     }
+    return 0;
 }
 
-static void attention_backward(const struct transformer_block *b, struct transformer_block *gb,
-                               struct runtime *rt, size_t layer, size_t num_heads) {
+static int attention_backward(const struct transformer_block *b, struct transformer_block *gb,
+                              struct runtime *rt, size_t layer, size_t num_heads) {
     size_t seq_len = rt->seq_len;
     size_t dim = rt->dim;
     size_t head_dim = dim / num_heads;
@@ -229,9 +244,9 @@ static void attention_backward(const struct transformer_block *b, struct transfo
 
     // attn_update = head_outputs @ W_o
     // d_head -> dscratch, dW_o accumulate
-    matmul_backward(rt->head_outputs[layer], b->attn_output_weights, rt->dresidual,
-                    rt->dscratch, gb->attn_output_weights,
-                    seq_len, dim, dim, 0, 1);
+    if (matmul_backward(rt->head_outputs[layer], b->attn_output_weights, rt->dresidual,
+                        rt->dscratch, gb->attn_output_weights,
+                        seq_len, dim, dim, 0, 1) != 0) return -1;
 
     // dscratch holds d_head_outputs. Backprop updates dQ/dK/dV.
     // dscratch2 used as dQ accumulator workspace... we need dQ, dK, dV buffers.
@@ -285,15 +300,15 @@ static void attention_backward(const struct transformer_block *b, struct transfo
     float *d_normed = d_head; // reuse — d_head no longer needed
     zero_n(d_normed, seq_len * dim);
 
-    matmul_backward(rt->attn_normed[layer], b->query_weights, dQ,
-                    d_normed, gb->query_weights,
-                    seq_len, dim, dim, 1, 1);
-    matmul_backward(rt->attn_normed[layer], b->key_weights, dK,
-                    d_normed, gb->key_weights,
-                    seq_len, dim, dim, 1, 1);
-    matmul_backward(rt->attn_normed[layer], b->value_weights, dV,
-                    d_normed, gb->value_weights,
-                    seq_len, dim, dim, 1, 1);
+    if (matmul_backward(rt->attn_normed[layer], b->query_weights, dQ,
+                        d_normed, gb->query_weights,
+                        seq_len, dim, dim, 1, 1) != 0 ||
+        matmul_backward(rt->attn_normed[layer], b->key_weights, dK,
+                        d_normed, gb->key_weights,
+                        seq_len, dim, dim, 1, 1) != 0 ||
+        matmul_backward(rt->attn_normed[layer], b->value_weights, dV,
+                        d_normed, gb->value_weights,
+                        seq_len, dim, dim, 1, 1) != 0) return -1;
 
     // LN backward into temp + skip
     // using dQ as dx from LN
@@ -305,6 +320,7 @@ static void attention_backward(const struct transformer_block *b, struct transfo
     for (size_t i = 0; i < seq_len * dim; i++) {
         rt->dresidual[i] += dQ[i];
     }
+    return 0;
 }
 
 int model_backward(const struct transformer *t, struct runtime *rt,
@@ -322,9 +338,9 @@ int model_backward(const struct transformer *t, struct runtime *rt,
     */
 
     // logits = final_normed @ W_unembed
-    matmul_backward(rt->final_normed, t->unembedding_weights, rt->dlogits,
-                    rt->dscratch, g->tensors.unembedding_weights,
-                    seq_len, dim, vocab, 0, 1);
+    if (matmul_backward(rt->final_normed, t->unembedding_weights, rt->dlogits,
+                        rt->dscratch, g->tensors.unembedding_weights,
+                        seq_len, dim, vocab, 0, 1) != 0) return -1;
 
     // final LN: x is residual after last block (= layer_residuals[last] or residual)
     // After forward, rt->residual still holds the post-last-block state
@@ -334,8 +350,9 @@ int model_backward(const struct transformer *t, struct runtime *rt,
                         seq_len, dim);
 
     for (size_t layer = t->num_layers; layer-- > 0; ) {
-        mlp_backward(&t->blocks[layer], &g->tensors.blocks[layer], rt, layer);
-        attention_backward(&t->blocks[layer], &g->tensors.blocks[layer], rt, layer, t->num_heads);
+        if (mlp_backward(&t->blocks[layer], &g->tensors.blocks[layer], rt, layer) != 0 ||
+            attention_backward(&t->blocks[layer], &g->tensors.blocks[layer],
+                               rt, layer, t->num_heads) != 0) return -1;
     }
 
     // token_ids[i]=3 means row 3 of the token embedding table gets that residual grad.
@@ -352,12 +369,24 @@ int model_backward(const struct transformer *t, struct runtime *rt,
 }
 
 void sgd_step(struct transformer *t, const struct grads *g, float lr) {
+#ifdef USE_GPU_MATMUL
+    if (gpu_pipeline_active()) {
+        /* weights and grads live on the device */
+        gpu_sgd_step(lr);
+        return;
+    }
+#endif
     for (size_t i = 0; i < t->weight_count; i++)
         t->weights[i] -= lr * g->tensors.weights[i];
 }
 
 float train_gradients(const struct transformer *t, struct runtime *rt, struct grads *g,
                       const int *token_ids, size_t seq_len) {
+#ifdef USE_GPU_MATMUL
+    /* whole step on the device when the pipeline is initialized */
+    if (gpu_pipeline_active())
+        return gpu_train_gradients(token_ids, seq_len);
+#endif
     if (seq_len < 2) return -1.0f;
 
     if (model_forward(t, rt, token_ids, seq_len) != 0) return -1.0f;
