@@ -6,8 +6,13 @@
 #endif
 
 #include <math.h>
+#include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#define ADAM_MAGIC "ADMW"
+#define ADAM_FILE_VERSION 1u
 
 static void zero_n(float *p, size_t n) {
     if (p) memset(p, 0, n * sizeof(float));
@@ -407,6 +412,79 @@ void adam_step(struct transformer *t, struct adam_state *a, struct grads *g,
         float vhat = a->v[i] / bc2;
         t->weights[i] -= lr * (mhat / (sqrtf(vhat) + ADAM_EPS) + wd * t->weights[i]);
     }
+}
+
+int adam_pull(struct adam_state *a) {
+    if (a == NULL) return -1;
+#ifdef USE_GPU_MATMUL
+    if (gpu_pipeline_active()) return gpu_adam_export(a->m, a->v, &a->step);
+#endif
+    return 0;
+}
+
+int adam_push(const struct adam_state *a) {
+    if (a == NULL) return -1;
+#ifdef USE_GPU_MATMUL
+    if (gpu_pipeline_active()) return gpu_adam_import(a->m, a->v, a->step);
+#endif
+    return 0;
+}
+
+int adam_save(const struct adam_state *a, size_t weight_count,
+              long long steps_completed, const char *path) {
+    if (a == NULL || a->m == NULL || a->v == NULL || path == NULL) return -1;
+    size_t plen = strlen(path);
+    char *tmp = malloc(plen + 5);
+    if (tmp == NULL) return -1;
+    memcpy(tmp, path, plen);
+    memcpy(tmp + plen, ".tmp", 5);
+
+    int ok = 0;
+    FILE *f = fopen(tmp, "wb");
+    if (f != NULL) {
+        uint32_t version = ADAM_FILE_VERSION;
+        uint64_t count = (uint64_t)weight_count;
+        int64_t step = (int64_t)a->step, done = (int64_t)steps_completed;
+        ok = fwrite(ADAM_MAGIC, 1, 4, f) == 4 &&
+             fwrite(&version, sizeof(version), 1, f) == 1 &&
+             fwrite(&count, sizeof(count), 1, f) == 1 &&
+             fwrite(&step, sizeof(step), 1, f) == 1 &&
+             fwrite(&done, sizeof(done), 1, f) == 1 &&
+             fwrite(a->m, sizeof(float), weight_count, f) == weight_count &&
+             fwrite(a->v, sizeof(float), weight_count, f) == weight_count;
+        if (fclose(f) != 0) ok = 0;
+    }
+    if (ok) {
+        remove(path); /* Windows rename() won't overwrite */
+        ok = rename(tmp, path) == 0;
+    }
+    if (!ok) remove(tmp);
+    free(tmp);
+    return ok ? 0 : -1;
+}
+
+int adam_load(struct adam_state *a, size_t weight_count,
+              long long *steps_completed, const char *path) {
+    if (a == NULL || a->m == NULL || a->v == NULL || path == NULL) return -1;
+    FILE *f = fopen(path, "rb");
+    if (f == NULL) return 1;
+
+    char magic[4];
+    uint32_t version = 0;
+    uint64_t count = 0;
+    int64_t step = 0, done = 0;
+    int ok = fread(magic, 1, 4, f) == 4 && memcmp(magic, ADAM_MAGIC, 4) == 0 &&
+             fread(&version, sizeof(version), 1, f) == 1 && version == ADAM_FILE_VERSION &&
+             fread(&count, sizeof(count), 1, f) == 1 && count == (uint64_t)weight_count &&
+             fread(&step, sizeof(step), 1, f) == 1 && step >= 0 &&
+             fread(&done, sizeof(done), 1, f) == 1 &&
+             fread(a->m, sizeof(float), weight_count, f) == weight_count &&
+             fread(a->v, sizeof(float), weight_count, f) == weight_count;
+    fclose(f);
+    if (!ok) return -1;
+    a->step = (long long)step;
+    if (steps_completed) *steps_completed = (long long)done;
+    return 0;
 }
 
 float train_gradients(const struct transformer *t, struct runtime *rt, struct grads *g,

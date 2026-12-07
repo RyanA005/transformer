@@ -84,6 +84,14 @@ Add that flag permanently to your run command once it works.
 - Optimizer is AdamW always (β1 0.9, β2 0.95); `--wd F` tunes the decay
   (`--wd 0` disables).
 
+- Every checkpoint save also writes the AdamW moments to `<ckpt>.adam`
+  (about 2x the checkpoint size). `--resume CKPT` picks up `CKPT.adam`
+  if it exists, so training continues with the same optimizer state;
+  without it (older checkpoints) the moments start at zero. Rank 0 reads
+  the file and broadcasts it, so it only needs to exist on the head node.
+  Keep `--start-step` equal to the step the checkpoint was saved at;
+  a mismatch prints a warning.
+
 - Each laptop builds its own binary (GPU arch can differ per node),
   so never copy binaries between laptops - build with `make mpi-cuda` locally.
 - Gradients are averaged across laptops every step

@@ -33,4 +33,7 @@ nvcc %NVFLAGS% -o test\gpu_matmul_test.exe test\gpu_matmul_test.c src\helpers.c 
 echo == test\gpu_step_test.exe ==
 nvcc %NVFLAGS% -DUSE_GPU_MATMUL -o test\gpu_step_test.exe test\gpu_step_test.c src\helpers.c src\model.c src\normalization.c src\train.c %CU_SRC% || exit /b 1
 
+echo == test\adam_resume_test.exe ==
+nvcc %NVFLAGS% -DUSE_GPU_MATMUL -o test\adam_resume_test.exe test\adam_resume_test.c src\helpers.c src\model.c src\normalization.c src\train.c %CU_SRC% || exit /b 1
+
 echo build ok (%CUDA_ARCH%)

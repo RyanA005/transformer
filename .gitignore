@@ -17,6 +17,7 @@ transformer_cuda_matmul
 # training artifacts / checkpoints
 *.bin
 *.ckpt
+*.ckpt.adam
 archive/
 
 # prepared data
