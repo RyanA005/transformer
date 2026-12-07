@@ -13,6 +13,7 @@
 #include "gpu_pipeline.h"
 #include "gpu_matmul.h"
 #include "model.h"
+#include "train.h"
 
 #include <cuda_runtime.h>
 
@@ -168,7 +169,14 @@ static __device__ float block_sum(float v, float *shared, size_t tid, size_t thr
         if (tid < stride) shared[tid] += shared[tid + stride];
         __syncthreads();
     }
-    return shared[0];
+    float result = shared[0];
+    /*
+      Barrier before returning: the caller often reduces twice in a row and
+      reuses the same buffer. Without this, a fast thread's next write to
+      shared[0] can race a slow thread's read of it.
+    */
+    __syncthreads();
+    return result;
 }
 
 static __device__ float block_max(float v, float *shared, size_t tid, size_t threads) {
@@ -178,7 +186,9 @@ static __device__ float block_max(float v, float *shared, size_t tid, size_t thr
         if (tid < stride) shared[tid] = fmaxf(shared[tid], shared[tid + stride]);
         __syncthreads();
     }
-    return shared[0];
+    float result = shared[0];
+    __syncthreads();
+    return result;
 }
 
 /* ------------------------------------------------------------- kernels */
@@ -460,6 +470,11 @@ __global__ static void sgd_kernel(float *w, const float *g, float lr, size_t n) 
     if (i < n) w[i] -= lr * g[i];
 }
 
+__global__ static void scale_kernel(float *g, float s, size_t n) {
+    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) g[i] *= s;
+}
+
 /* -------------------------------------------------------- orchestration */
 
 static int matmul_backward_device(const float *A, const float *B, const float *dC,
@@ -564,6 +579,12 @@ static int gpu_forward(size_t seq_len) {
 static float gpu_loss(size_t seq_len) {
     size_t n_targets = seq_len - 1;
     if (dev_zero(ctx.loss, 1) != 0) return -1.0f;
+    /*
+      The last row has no target and stays zero, exactly like the CPU's
+      zero_n(dlogits). Without this, a stale last row from a previous
+      example leaks into the unembedding backward when accumulating.
+    */
+    if (dev_zero(ctx.dlogits, seq_len * ctx.vocab_size) != 0) return -1.0f;
     cross_entropy_kernel<<<(unsigned)n_targets, PIPELINE_THREADS>>>(
         ctx.logits, ctx.token_ids, ctx.dlogits, ctx.loss,
         ctx.vocab_size, n_targets);
@@ -575,14 +596,16 @@ static float gpu_loss(size_t seq_len) {
 }
 
 static int gpu_backward(size_t seq_len) {
+    /*
+      Accumulates into ctx.grads; the caller decides when to zero it
+      (single-example steps zero first, batches accumulate across examples).
+    */
     size_t dim = ctx.dim;
     size_t vocab = ctx.vocab_size;
     size_t resid_n = seq_len * dim;
     size_t hidden_n = seq_len * 4 * dim;
     size_t head_dim = dim / ctx.num_heads;
     float scale = 1.0f / sqrtf((float)head_dim);
-
-    if (dev_zero(ctx.grads, ctx.weight_count) != 0) return -1;
 
     // logits = final_normed @ unembed
     if (matmul_backward_device(ctx.final_normed, ctx.unembedding_weights, ctx.dlogits,
@@ -877,7 +900,17 @@ int gpu_pipeline_active(void) {
     return ctx.active;
 }
 
+int gpu_zero_grads(void) {
+    if (!ctx.active) return -1;
+    return dev_zero(ctx.grads, ctx.weight_count);
+}
+
 float gpu_train_gradients(const int *token_ids, size_t seq_len) {
+    if (gpu_zero_grads() != 0) return -1.0f;
+    return gpu_accumulate_gradients(token_ids, seq_len);
+}
+
+float gpu_accumulate_gradients(const int *token_ids, size_t seq_len) {
     if (!ctx.active || token_ids == NULL || seq_len < 2 || seq_len > ctx.max_seq_len)
         return -1.0f;
 
@@ -890,6 +923,13 @@ float gpu_train_gradients(const int *token_ids, size_t seq_len) {
 
     if (gpu_backward(seq_len) != 0) return -1.0f;
     return loss;
+}
+
+int gpu_scale_grads(float s) {
+    if (!ctx.active) return -1;
+    unsigned blocks = (unsigned)((ctx.weight_count + PIPELINE_THREADS - 1) / PIPELINE_THREADS);
+    scale_kernel<<<blocks, PIPELINE_THREADS>>>(ctx.grads, s, ctx.weight_count);
+    return check_kernel("scale_kernel");
 }
 
 int gpu_sgd_step(float lr) {
@@ -906,4 +946,13 @@ int gpu_sync_weights(struct transformer *t) {
         return -1;
     }
     return copy_d2h(t->weights, ctx.weights, ctx.weight_count * sizeof(float));
+}
+
+int gpu_sync_grads(struct grads *g) {
+    if (!ctx.active || g == NULL) return -1;
+    if (g->tensors.weight_count != ctx.weight_count) {
+        fprintf(stderr, "gpu_pipeline: grad count mismatch on sync\n");
+        return -1;
+    }
+    return copy_d2h(g->tensors.weights, ctx.grads, ctx.weight_count * sizeof(float));
 }

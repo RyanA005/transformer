@@ -29,6 +29,7 @@ static void random_ids(int *ids, size_t seq_len, size_t vocab) {
 }
 
 int main(void) {
+    setvbuf(stdout, NULL, _IONBF, 0); /* prints survive assert aborts */
     const size_t vocab = 37, dim = 16, ctx = 24, layers = 2, heads = 2;
     const size_t seq_len = 20;
     const float lr = 0.05f;
@@ -86,6 +87,115 @@ int main(void) {
         if (diff > worst) worst = diff;
     }
     printf("weights: %zu mismatches, worst relative diff %.2e\n",
+           mismatches, worst);
+    assert(mismatches == 0);
+
+    grads_free(&cpu_g);
+    runtime_free(&cpu_rt);
+    model_free(&cpu_t);
+    model_free(&gpu_t);
+    gpu_pipeline_shutdown();
+
+    /*
+      Batch-of-2 parity: zero once, accumulate two examples, scale to a mean,
+      then update. Exercises zero_grads / train_accumulate / scale_grads.
+    */
+    srand(4321);
+    assert(model_init(&cpu_t, vocab, dim, ctx, layers, heads) == 0);
+    srand(4321);
+    assert(model_init(&gpu_t, vocab, dim, ctx, layers, heads) == 0);
+    assert(memcmp(cpu_t.weights, gpu_t.weights,
+                  cpu_t.weight_count * sizeof(float)) == 0);
+
+    int batch_ids[2][ctx];
+    random_ids(batch_ids[0], seq_len, vocab);
+    random_ids(batch_ids[1], seq_len, vocab);
+
+    /*
+      CPU side first: the GPU pipeline must NOT be active yet, or these
+      calls would dispatch to the device.
+    */
+    float cpu_batch_loss = 0.0f;
+    assert(runtime_init(&cpu_rt, &cpu_t) == 0);
+    assert(grads_init(&cpu_g, &cpu_t) == 0);
+    zero_grads(&cpu_t, &cpu_g);
+    for (size_t b = 0; b < 2; b++) {
+        float l = train_accumulate(&cpu_t, &cpu_rt, &cpu_g, batch_ids[b], seq_len);
+        assert(isfinite(l) && l > 0.0f);
+        cpu_batch_loss += l;
+    }
+    scale_grads(&cpu_t, &cpu_g, 0.5f);
+    sgd_step(&cpu_t, &cpu_g, lr);
+
+    // GPU side: the same batch through the device dispatch
+    float gpu_batch_loss = 0.0f;
+    assert(runtime_init(&gpu_rt, &gpu_t) == 0);
+    assert(grads_init(&gpu_g, &gpu_t) == 0);
+    assert(gpu_pipeline_init(&gpu_t) == 0);
+    zero_grads(&gpu_t, &gpu_g);
+    for (size_t b = 0; b < 2; b++) {
+        float l = train_accumulate(&gpu_t, &gpu_rt, &gpu_g, batch_ids[b], seq_len);
+        assert(isfinite(l) && l > 0.0f);
+        gpu_batch_loss += l;
+    }
+    scale_grads(&gpu_t, &gpu_g, 0.5f);
+    sgd_step(&gpu_t, &gpu_g, lr);
+    assert(gpu_sync_weights(&gpu_t) == 0);
+
+    /* compare the summed gradients before they hit the optimizer */
+    assert(gpu_sync_grads(&gpu_g) == 0);
+    {
+        size_t gmis = 0;
+        float gworst = 0.0f;
+        size_t shown = 0;
+        for (size_t i = 0; i < cpu_g.tensors.weight_count; i++) {
+            float a = cpu_g.tensors.weights[i], b = gpu_g.tensors.weights[i];
+            if (!nearly_equal(a, b)) {
+                gmis++;
+                if (shown < 12) {
+                    printf("grad[%zu] cpu=%.6f gpu=%.6f\n", i, a, b);
+                    shown++;
+                }
+            }
+            float diff = fabsf(a - b) / fmaxf(1.0f, fmaxf(fabsf(a), fabsf(b)));
+            if (diff > gworst) gworst = diff;
+        }
+        printf("grads: %zu mismatches, worst %.2e\n", gmis, gworst);
+    }
+
+    printf("batch loss cpu=%.6f gpu=%.6f\n",
+           cpu_batch_loss / 2.0f, gpu_batch_loss / 2.0f);
+    assert(nearly_equal(cpu_batch_loss / 2.0f, gpu_batch_loss / 2.0f));
+    mismatches = 0;
+    worst = 0.0f;
+    {
+        struct region { const char *name; size_t start, end; };
+        size_t layer_stride = 4 * dim * dim + 4 * dim + dim * 4 * dim + 4 * dim * dim;
+        size_t layer_base = (2 * vocab + ctx) * dim;
+        struct region regions[] = {
+            {"token_emb", 0, vocab * dim},
+            {"pos_emb", vocab * dim, (vocab + ctx) * dim},
+            {"unembed", (vocab + ctx) * dim, (2 * vocab + ctx) * dim},
+            {"layer0", layer_base, layer_base + layer_stride},
+            {"layer1", layer_base + layer_stride, layer_base + 2 * layer_stride},
+            {"final_norm", layer_base + 2 * layer_stride, cpu_t.weight_count},
+        };
+        for (size_t r = 0; r < 6; r++) {
+            size_t count = 0;
+            float rworst = 0.0f;
+            for (size_t i = regions[r].start; i < regions[r].end; i++) {
+                float a = cpu_t.weights[i], b = gpu_t.weights[i];
+                if (!nearly_equal(a, b)) count++;
+                float diff = fabsf(a - b) / fmaxf(1.0f, fmaxf(fabsf(a), fabsf(b)));
+                if (diff > rworst) rworst = diff;
+            }
+            printf("%-10s %zu mismatches, worst %.2e\n",
+                   regions[r].name, count, rworst);
+            mismatches += count;
+            if (rworst > worst) worst = rworst;
+        }
+    }
+    printf("batch weights: %zu mismatches, worst relative diff %.2e\n",
            mismatches, worst);
     assert(mismatches == 0);
 

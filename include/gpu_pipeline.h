@@ -31,11 +31,21 @@ int gpu_pipeline_active(void);
 */
 float gpu_train_gradients(const int *token_ids, size_t seq_len);
 
+/* forward -> loss -> backward without clearing gradients (grad accumulation) */
+float gpu_accumulate_gradients(const int *token_ids, size_t seq_len);
+
+int gpu_zero_grads(void);
+int gpu_scale_grads(float s);
+
 /* device-side w -= lr * g over every weight */
 int gpu_sgd_step(float lr);
 
 /* copy device weights back into t->weights (for checkpointing) */
 int gpu_sync_weights(struct transformer *t);
+
+/* copy device gradients back into g->tensors.weights (debugging/tests) */
+struct grads;
+int gpu_sync_grads(struct grads *g);
 
 #ifdef __cplusplus
 }

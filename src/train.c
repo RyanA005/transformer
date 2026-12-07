@@ -380,12 +380,43 @@ void sgd_step(struct transformer *t, const struct grads *g, float lr) {
         t->weights[i] -= lr * g->tensors.weights[i];
 }
 
-float train_gradients(const struct transformer *t, struct runtime *rt, struct grads *g,
-                      const int *token_ids, size_t seq_len) {
+/*
+  Clear gradients on whichever side currently holds them: the device mirror
+  when the GPU pipeline is active, otherwise the host grads buffer.
+*/
+void zero_grads(const struct transformer *t, struct grads *g) {
 #ifdef USE_GPU_MATMUL
-    /* whole step on the device when the pipeline is initialized */
+    if (gpu_pipeline_active()) {
+        gpu_zero_grads();
+        return;
+    }
+#endif
+    (void)t;
+    grads_zero(g);
+}
+
+/* multiply gradients by s (used to turn an accumulated sum into a mean) */
+void scale_grads(const struct transformer *t, struct grads *g, float s) {
+#ifdef USE_GPU_MATMUL
+    if (gpu_pipeline_active()) {
+        gpu_scale_grads(s);
+        return;
+    }
+#endif
+    (void)t;
+    for (size_t i = 0; i < g->tensors.weight_count; i++)
+        g->tensors.weights[i] *= s;
+}
+
+/*
+  forward -> loss -> backward without clearing gradients first.
+  Call zero_grads once before the first accumulate of a batch.
+*/
+float train_accumulate(const struct transformer *t, struct runtime *rt, struct grads *g,
+                       const int *token_ids, size_t seq_len) {
+#ifdef USE_GPU_MATMUL
     if (gpu_pipeline_active())
-        return gpu_train_gradients(token_ids, seq_len);
+        return gpu_accumulate_gradients(token_ids, seq_len);
 #endif
     if (seq_len < 2) return -1.0f;
 
@@ -394,9 +425,21 @@ float train_gradients(const struct transformer *t, struct runtime *rt, struct gr
     float loss = cross_entropy_next_token(rt, token_ids);
     if (loss < 0.0f) return -1.0f;
 
-    grads_zero(g);
     if (model_backward(t, rt, g, token_ids) != 0) return -1.0f;
     return loss;
+}
+
+float train_gradients(const struct transformer *t, struct runtime *rt, struct grads *g,
+                      const int *token_ids, size_t seq_len) {
+#ifdef USE_GPU_MATMUL
+    if (gpu_pipeline_active()) {
+        gpu_zero_grads();
+        return gpu_accumulate_gradients(token_ids, seq_len);
+    }
+#endif
+    if (seq_len < 2) return -1.0f;
+    zero_grads(t, g);
+    return train_accumulate(t, rt, g, token_ids, seq_len);
 }
 
 float train_step(struct transformer *t, struct runtime *rt, struct grads *g,

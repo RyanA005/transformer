@@ -31,6 +31,20 @@ int model_backward(const struct transformer *t, struct runtime *rt,
 float train_gradients(const struct transformer *t, struct runtime *rt, struct grads *g,
                       const int *token_ids, size_t seq_len);
 
+/*
+  forward -> loss -> backward WITHOUT clearing gradients first, so a batch
+  can accumulate N examples' gradients into one update.
+  Call zero_grads once before the first accumulate of a batch.
+*/
+float train_accumulate(const struct transformer *t, struct runtime *rt, struct grads *g,
+                       const int *token_ids, size_t seq_len);
+
+/* clear gradients (host memset, or the device mirror when the GPU pipeline is active) */
+void zero_grads(const struct transformer *t, struct grads *g);
+
+/* multiply gradients by s (used to turn an accumulated sum into a mean) */
+void scale_grads(const struct transformer *t, struct grads *g, float s);
+
 // w -= lr * dw  for every weight tensor
 void sgd_step(struct transformer *t, const struct grads *g, float lr);
 

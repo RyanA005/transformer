@@ -33,6 +33,7 @@ struct app_config {
     int max_new_tokens;
     int generate;
     int seed_preamble; /* default on: inject universal asm header after <asm> */
+    int batch;         /* examples per update; grads are averaged over them */
     float lr;
     size_t dim;
     size_t max_context;
@@ -45,8 +46,8 @@ static void usage(const char *argv0) {
     fprintf(stderr,
             "usage:\n"
             "  train:  %s [--data DIR] [--steps N] [--start-step N] [--resume CKPT]\n"
-            "          [--lr F] [--dim N] [--context N] [--layers N] [--heads N]\n"
-            "          [--ckpt PATH] [--save-every N] [--log PATH] [--seed N]\n"
+            "          [--lr F] [--batch N] [--dim N] [--context N] [--layers N]\n"
+            "          [--heads N] [--ckpt PATH] [--save-every N] [--log PATH] [--seed N]\n"
             "  infer:  %s --generate [--ckpt PATH] [--data DIR] [--prompt TEXT]\n"
             "          [--max-new N] [--no-preamble]\n",
             argv0, argv0);
@@ -64,6 +65,7 @@ static int parse_args(int argc, char **argv, struct app_config *cfg, int report)
     cfg->max_new_tokens = 128;
     cfg->generate = 0;
     cfg->seed_preamble = 1;
+    cfg->batch = 1;
     cfg->lr = 1e-3f;
     cfg->dim = 128;
     cfg->max_context = 512;
@@ -90,6 +92,8 @@ static int parse_args(int argc, char **argv, struct app_config *cfg, int report)
             cfg->prompt = val; i++;
         } else if (strcmp(arg, "--steps") == 0 && val) {
             cfg->steps = atoi(val); i++;
+        } else if (strcmp(arg, "--batch") == 0 && val) {
+            cfg->batch = atoi(val); i++;
         } else if (strcmp(arg, "--start-step") == 0 && val) {
             cfg->start_step = atoi(val); i++;
         } else if (strcmp(arg, "--save-every") == 0 && val) {
@@ -129,6 +133,7 @@ static int parse_args(int argc, char **argv, struct app_config *cfg, int report)
     }
 
     if (cfg->steps < 1 || cfg->start_step < 0 || cfg->lr <= 0.0f ||
+        cfg->batch < 1 ||
         cfg->save_every < 0 || cfg->start_step > INT_MAX - cfg->steps) {
         if (report) fprintf(stderr, "invalid training config\n");
         return -1;
@@ -496,18 +501,36 @@ static int run_train(const struct app_config *cfg, int rank, int nprocs) {
     for (int step = 0; step < cfg->steps; step++) {
         clock_gettime(CLOCK_MONOTONIC, &step_start);
         int abs_step = cfg->start_step + step;
-        size_t index = (size_t)rank + ((size_t)rand() % local_examples) * (size_t)nprocs;
-        size_t seq_len = 0;
-        if (dataset_example_window(&ds, index, t.max_context, window, &seq_len) != 0) {
-            fprintf(stderr, "rank %d: failed to sample example %zu\n", rank, index);
-            goto done;
-        }
 
-        float loss = train_gradients(&t, &rt, &g, window, seq_len);
-        if (!isfinite(loss) || loss < 0.0f) {
-            fprintf(stderr, "rank %d: gradient computation failed at step %d\n", rank, abs_step);
-            goto done;
+        /*
+          One update = --batch examples. Gradients are zeroed once, each
+          example accumulates into them, then they're scaled into a mean
+          before the optimizer applies lr.
+        */
+        zero_grads(&t, &g);
+        float batch_loss = 0.0f;
+        size_t batch_tokens = 0;
+        size_t last_index = 0;
+        for (int example = 0; example < cfg->batch; example++) {
+            size_t index = (size_t)rank + ((size_t)rand() % local_examples) * (size_t)nprocs;
+            size_t seq_len = 0;
+            if (dataset_example_window(&ds, index, t.max_context, window, &seq_len) != 0) {
+                fprintf(stderr, "rank %d: failed to sample example %zu\n", rank, index);
+                goto done;
+            }
+
+            float example_loss = train_accumulate(&t, &rt, &g, window, seq_len);
+            if (!isfinite(example_loss) || example_loss < 0.0f) {
+                fprintf(stderr, "rank %d: gradient computation failed at step %d\n",
+                        rank, abs_step);
+                goto done;
+            }
+            batch_loss += example_loss;
+            batch_tokens += seq_len;
+            last_index = index;
         }
+        scale_grads(&t, &g, 1.0f / (float)cfg->batch);
+        float loss = batch_loss / (float)cfg->batch;
 
         int report_step = step % 10 == 0 || step == cfg->steps - 1;
 #ifdef USE_MPI
@@ -524,19 +547,19 @@ static int run_train(const struct app_config *cfg, int rank, int nprocs) {
         clock_gettime(CLOCK_MONOTONIC, &step_end);
         double step_ms = (step_end.tv_sec - step_start.tv_sec) * 1e3 +
                          (step_end.tv_nsec - step_start.tv_nsec) / 1e6;
-        double tokens_per_s = seq_len * 1e3 / step_ms;
+        double tokens_per_s = batch_tokens * 1e3 / step_ms;
 
         if (rank != 0) continue;
         if (step == 0) first_loss = loss;
         last_loss = loss;
 
         if (logf != NULL) {
-            fprintf(logf, "%d,%.6f,%zu,%zu\n", abs_step, loss, seq_len, index);
+            fprintf(logf, "%d,%.6f,%zu,%zu\n", abs_step, loss, batch_tokens, last_index);
             if (step % 10 == 0) fflush(logf);
         }
         if (report_step) {
-            printf("step %5d  loss=%.6f  seq_len=%zu  example=%zu  %.1f ms  %.0f tok/s\n",
-                   abs_step, loss, seq_len, index, step_ms, tokens_per_s);
+            printf("step %5d  loss=%.6f  batch=%d  tokens=%zu  example=%zu  %.1f ms  %.0f tok/s\n",
+                   abs_step, loss, cfg->batch, batch_tokens, last_index, step_ms, tokens_per_s);
             fflush(stdout);
         }
 
