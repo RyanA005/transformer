@@ -15,7 +15,7 @@ struct transformer;
   with no PCIe round trips.
 
   Lifecycle: gpu_pipeline_init after model_init/model_load, then
-  train_gradients/sgd_step dispatch here automatically, and
+  train_gradients/adam_step dispatch here automatically, and
   gpu_pipeline_shutdown before the model is freed.
   gpu_sync_weights copies the updated weights back to the host, which
   model_save needs before writing a checkpoint.
@@ -31,11 +31,17 @@ int gpu_pipeline_active(void);
 */
 float gpu_train_gradients(const int *token_ids, size_t seq_len);
 
-/* device-side w -= lr * g over every weight */
-int gpu_sgd_step(float lr);
+/* device-side AdamW: moments live in the pipeline, valid after gpu_adam_init */
+int gpu_adam_init(void);
+int gpu_adam_step(float lr, float wd);
 
 /* copy device weights back into t->weights (for checkpointing) */
 int gpu_sync_weights(struct transformer *t);
+
+/* copy the whole device gradient buffer to/from a host array
+   (for MPI allreduce across ranks) */
+int gpu_export_grads(float *host_out);
+int gpu_import_grads(const float *host_in);
 
 #ifdef __cplusplus
 }

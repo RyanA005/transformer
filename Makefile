@@ -3,7 +3,7 @@ MPICC ?= mpicc
 NVCC ?= nvcc
 CFLAGS = -Wall -Wextra -O2 -Iinclude
 LDFLAGS = -lm
-CUDA_ARCH ?= sm_75
+CUDA_ARCH ?= sm_50
 
 SRC = src/main.c src/helpers.c src/model.c src/normalization.c src/train.c src/tokenizer.c src/dataset.c
 LIB_SRC = src/helpers.c src/model.c src/normalization.c src/train.c src/tokenizer.c
@@ -23,15 +23,23 @@ CUDA_TEST_BIN = test/gpu_matmul_test
 CUDA_STEP_TEST_OBJ = $(CUDA_BUILD)/gpu_step_test.o
 CUDA_STEP_TEST_BIN = test/gpu_step_test
 
+# combined build: MPI ranks + on-device pipeline (needs nvcc and mpicc)
+MPI_CUDA_BIN = transformer_mpi_cuda
+MPI_CUDA_BUILD = build/mpi_cuda
+MPI_CUDA_C_OBJS = $(patsubst src/%.c,$(MPI_CUDA_BUILD)/%.o,$(SRC))
+CUDA_HOME ?= $(patsubst %/bin/nvcc,%,$(shell which $(NVCC)))
+
 TEST_BINS = test/tokenizer_test test/math_test test/overfit_test test/pipeline_test
 
-.PHONY: all mpi cuda-matmul cuda-test cuda-step-test clean run test
+.PHONY: all mpi cuda-matmul mpi-cuda cuda-test cuda-step-test clean run test
 
 all: $(BIN)
 
 mpi: $(MPI_BIN)
 
 cuda-matmul: $(CUDA_BIN)
+
+mpi-cuda: $(MPI_CUDA_BIN)
 
 cuda-test: $(CUDA_TEST_BIN)
 	./$(CUDA_TEST_BIN)
@@ -44,6 +52,14 @@ $(BIN): $(SRC) $(HEADERS)
 
 $(MPI_BIN): $(SRC) $(HEADERS)
 	$(MPICC) $(CFLAGS) -DUSE_MPI -o $@ $(SRC) $(LDFLAGS)
+
+$(MPI_CUDA_C_OBJS): $(HEADERS) include/gpu_matmul.h include/gpu_pipeline.h
+$(MPI_CUDA_BUILD)/%.o: src/%.c
+	@mkdir -p $(dir $@)
+	$(MPICC) $(CFLAGS) -DUSE_MPI -DUSE_GPU_MATMUL -c $< -o $@
+
+$(MPI_CUDA_BIN): $(MPI_CUDA_C_OBJS) $(CUDA_KERNEL_OBJ) $(CUDA_PIPELINE_OBJ)
+	$(MPICC) -o $@ $^ -L$(CUDA_HOME)/lib64 -lcudart $(LDFLAGS)
 
 $(CUDA_BIN): $(CUDA_C_OBJS) $(CUDA_KERNEL_OBJ) $(CUDA_PIPELINE_OBJ)
 	$(NVCC) -o $@ $^ $(LDFLAGS)
@@ -100,5 +116,5 @@ test/pipeline_test: test/pipeline_test.c $(PIPELINE_SRC) include/dataset.h inclu
 	$(CC) $(CFLAGS) -o $@ test/pipeline_test.c $(PIPELINE_SRC) $(LDFLAGS)
 
 clean:
-	rm -f $(BIN) $(MPI_BIN) $(CUDA_BIN) $(TEST_BINS) $(CUDA_TEST_BIN) $(CUDA_STEP_TEST_BIN)
-	rm -rf $(CUDA_BUILD)
+	rm -f $(BIN) $(MPI_BIN) $(MPI_CUDA_BIN) $(CUDA_BIN) $(TEST_BINS) $(CUDA_TEST_BIN) $(CUDA_STEP_TEST_BIN)
+	rm -rf $(CUDA_BUILD) $(MPI_CUDA_BUILD)

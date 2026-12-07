@@ -34,6 +34,7 @@ struct app_config {
     int generate;
     int seed_preamble; /* default on: inject universal asm header after <asm> */
     float lr;
+    float wd;
     size_t dim;
     size_t max_context;
     size_t num_layers;
@@ -45,7 +46,7 @@ static void usage(const char *argv0) {
     fprintf(stderr,
             "usage:\n"
             "  train:  %s [--data DIR] [--steps N] [--start-step N] [--resume CKPT]\n"
-            "          [--lr F] [--dim N] [--context N] [--layers N] [--heads N]\n"
+            "          [--lr F] [--wd F] [--dim N] [--context N] [--layers N] [--heads N]\n"
             "          [--ckpt PATH] [--save-every N] [--log PATH] [--seed N]\n"
             "  infer:  %s --generate [--ckpt PATH] [--data DIR] [--prompt TEXT]\n"
             "          [--max-new N] [--no-preamble]\n",
@@ -65,6 +66,7 @@ static int parse_args(int argc, char **argv, struct app_config *cfg, int report)
     cfg->generate = 0;
     cfg->seed_preamble = 1;
     cfg->lr = 1e-3f;
+    cfg->wd = 0.01f;
     cfg->dim = 128;
     cfg->max_context = 512;
     cfg->num_layers = 4;
@@ -98,6 +100,8 @@ static int parse_args(int argc, char **argv, struct app_config *cfg, int report)
             cfg->max_new_tokens = atoi(val); i++;
         } else if (strcmp(arg, "--lr") == 0 && val) {
             cfg->lr = strtof(val, NULL); i++;
+        } else if (strcmp(arg, "--wd") == 0 && val) {
+            cfg->wd = strtof(val, NULL); i++;
         } else if (strcmp(arg, "--dim") == 0 && val) {
             cfg->dim = (size_t)atoi(val); i++;
         } else if (strcmp(arg, "--context") == 0 && val) {
@@ -408,6 +412,7 @@ static int run_train(const struct app_config *cfg, int rank, int nprocs) {
     struct transformer t = {0};
     struct runtime rt = {0};
     struct grads g = {0};
+    struct adam_state adam = {0};
     int *window = NULL;
     FILE *logf = NULL;
     int rc = 1;
@@ -459,6 +464,18 @@ static int run_train(const struct app_config *cfg, int rank, int nprocs) {
     }
 #endif
 
+    if (adam_init(&adam, &t) != 0) {
+        fprintf(stderr, "rank %d: adam init failed\n", rank);
+        goto done;
+    }
+#ifdef USE_GPU_MATMUL
+    /* device moments live in the pipeline; must come after gpu_pipeline_init */
+    if (gpu_pipeline_active() && gpu_adam_init() != 0) {
+        fprintf(stderr, "rank %d: device adam init failed\n", rank);
+        goto done;
+    }
+#endif
+
     window = malloc(t.max_context * sizeof(*window));
     if (window == NULL) {
         fprintf(stderr, "rank %d: window alloc failed\n", rank);
@@ -478,8 +495,8 @@ static int run_train(const struct app_config *cfg, int rank, int nprocs) {
     }
 
     if (rank == 0) {
-        printf("training steps=%d start_step=%d lr=%g save_every=%d ckpt=%s log=%s\n",
-               cfg->steps, cfg->start_step, (double)cfg->lr, cfg->save_every,
+        printf("training steps=%d start_step=%d lr=%g wd=%g save_every=%d ckpt=%s log=%s\n",
+               cfg->steps, cfg->start_step, (double)cfg->lr, (double)cfg->wd, cfg->save_every,
                cfg->ckpt_path, cfg->log_path ? cfg->log_path : "(none)");
         if (nprocs > 1)
             printf("MPI ranks=%d, examples per update=%d\n", nprocs, nprocs);
@@ -512,7 +529,21 @@ static int run_train(const struct app_config *cfg, int rank, int nprocs) {
         int report_step = step % 10 == 0 || step == cfg->steps - 1;
 #ifdef USE_MPI
         if (nprocs > 1) {
+#ifdef USE_GPU_MATMUL
+            /* gradients live on the device; bring them to the host for the reduce */
+            if (gpu_pipeline_active() && gpu_export_grads(g.tensors.weights) != 0) {
+                fprintf(stderr, "rank %d: gradient export failed at step %d\n", rank, abs_step);
+                goto done;
+            }
+#endif
             average_gradients(&g, nprocs);
+#ifdef USE_GPU_MATMUL
+            /* write the reduced gradients back into the device pipeline */
+            if (gpu_pipeline_active() && gpu_import_grads(g.tensors.weights) != 0) {
+                fprintf(stderr, "rank %d: gradient import failed at step %d\n", rank, abs_step);
+                goto done;
+            }
+#endif
             if (report_step || (cfg->log_path && cfg->log_path[0] != '\0')) {
                 float sum_loss = 0.0f;
                 MPI_Reduce(&loss, &sum_loss, 1, MPI_FLOAT, MPI_SUM, 0, MPI_COMM_WORLD);
@@ -520,7 +551,7 @@ static int run_train(const struct app_config *cfg, int rank, int nprocs) {
             }
         }
 #endif
-        sgd_step(&t, &g, cfg->lr);
+        adam_step(&t, &adam, &g, cfg->lr, cfg->wd);
         clock_gettime(CLOCK_MONOTONIC, &step_end);
         double step_ms = (step_end.tv_sec - step_start.tv_sec) * 1e3 +
                          (step_end.tv_nsec - step_start.tv_nsec) / 1e6;
@@ -576,6 +607,7 @@ done:
 #ifdef USE_GPU_MATMUL
     gpu_pipeline_shutdown();
 #endif
+    adam_free(&adam);
     grads_free(&g);
     runtime_free(&rt);
     model_free(&t);
