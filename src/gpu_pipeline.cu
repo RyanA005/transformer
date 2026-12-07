@@ -13,6 +13,7 @@
 #include "gpu_pipeline.h"
 #include "gpu_matmul.h"
 #include "model.h"
+#include "train.h"
 
 #include <cuda_runtime.h>
 
@@ -84,6 +85,12 @@ struct gpu_ctx {
     float *dhidden;       // max_seq x 4dim (dK and dV live here during attn bwd)
 
     int *token_ids;       // max_seq
+
+    // AdamW moments (device), valid after gpu_adam_init
+    float *adam_m;
+    float *adam_v;
+    long long adam_step_count;
+    int adam_ready;
 };
 
 static struct gpu_ctx ctx;
@@ -460,6 +467,18 @@ __global__ static void sgd_kernel(float *w, const float *g, float lr, size_t n) 
     if (i < n) w[i] -= lr * g[i];
 }
 
+__global__ static void adam_kernel(float *w, const float *g, float *m, float *v,
+                                   float lr, float wd, float bc1, float bc2, size_t n) {
+    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float grad = g[i];
+    m[i] = ADAM_BETA1 * m[i] + (1.0f - ADAM_BETA1) * grad;
+    v[i] = ADAM_BETA2 * v[i] + (1.0f - ADAM_BETA2) * grad * grad;
+    float mhat = m[i] / bc1;
+    float vhat = v[i] / bc2;
+    w[i] -= lr * (mhat / (sqrtf(vhat) + ADAM_EPS) + wd * w[i]);
+}
+
 /* -------------------------------------------------------- orchestration */
 
 static int matmul_backward_device(const float *A, const float *B, const float *dC,
@@ -680,6 +699,8 @@ static int gpu_backward(size_t seq_len) {
 static void gpu_free_all(void) {
     cudaFree(ctx.weights);
     cudaFree(ctx.grads);
+    cudaFree(ctx.adam_m);
+    cudaFree(ctx.adam_v);
     cudaFree(ctx.residual);
     cudaFree(ctx.final_normed);
     cudaFree(ctx.logits);
@@ -897,6 +918,33 @@ int gpu_sgd_step(float lr) {
     unsigned blocks = (unsigned)((ctx.weight_count + PIPELINE_THREADS - 1) / PIPELINE_THREADS);
     sgd_kernel<<<blocks, PIPELINE_THREADS>>>(ctx.weights, ctx.grads, lr, ctx.weight_count);
     return check_kernel("sgd_kernel");
+}
+
+int gpu_adam_init(void) {
+    if (!ctx.active) return -1;
+    if (ctx.adam_ready) return 0;
+    if (dev_malloc(&ctx.adam_m, ctx.weight_count) != 0 ||
+        dev_malloc(&ctx.adam_v, ctx.weight_count) != 0 ||
+        dev_zero(ctx.adam_m, ctx.weight_count) != 0 ||
+        dev_zero(ctx.adam_v, ctx.weight_count) != 0) {
+        fprintf(stderr, "gpu_pipeline: adam init failed\n");
+        return -1;
+    }
+    ctx.adam_step_count = 0;
+    ctx.adam_ready = 1;
+    return 0;
+}
+
+int gpu_adam_step(float lr, float wd) {
+    if (!ctx.active || !ctx.adam_ready) return -1;
+    ctx.adam_step_count++;
+    float bc1 = 1.0f - powf(ADAM_BETA1, (float)ctx.adam_step_count);
+    float bc2 = 1.0f - powf(ADAM_BETA2, (float)ctx.adam_step_count);
+    unsigned blocks = (unsigned)((ctx.weight_count + PIPELINE_THREADS - 1) / PIPELINE_THREADS);
+    adam_kernel<<<blocks, PIPELINE_THREADS>>>(
+        ctx.weights, ctx.grads, ctx.adam_m, ctx.adam_v,
+        lr, wd, bc1, bc2, ctx.weight_count);
+    return check_kernel("adam_kernel");
 }
 
 int gpu_sync_weights(struct transformer *t) {

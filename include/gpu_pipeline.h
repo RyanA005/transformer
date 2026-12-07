@@ -34,6 +34,10 @@ float gpu_train_gradients(const int *token_ids, size_t seq_len);
 /* device-side w -= lr * g over every weight */
 int gpu_sgd_step(float lr);
 
+/* device-side AdamW: moments live in the pipeline, valid after gpu_adam_init */
+int gpu_adam_init(void);
+int gpu_adam_step(float lr, float wd);
+
 /* copy device weights back into t->weights (for checkpointing) */
 int gpu_sync_weights(struct transformer *t);
 
