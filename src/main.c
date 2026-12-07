@@ -33,7 +33,6 @@ struct app_config {
     int max_new_tokens;
     int generate;
     int seed_preamble; /* default on: inject universal asm header after <asm> */
-    int opt_adam;      /* 0 = sgd, 1 = adamw */
     float lr;
     float wd;
     size_t dim;
@@ -47,7 +46,7 @@ static void usage(const char *argv0) {
     fprintf(stderr,
             "usage:\n"
             "  train:  %s [--data DIR] [--steps N] [--start-step N] [--resume CKPT]\n"
-            "          [--lr F] [--wd F] [--opt sgd|adamw] [--dim N] [--context N] [--layers N] [--heads N]\n"
+            "          [--lr F] [--wd F] [--dim N] [--context N] [--layers N] [--heads N]\n"
             "          [--ckpt PATH] [--save-every N] [--log PATH] [--seed N]\n"
             "  infer:  %s --generate [--ckpt PATH] [--data DIR] [--prompt TEXT]\n"
             "          [--max-new N] [--no-preamble]\n",
@@ -66,7 +65,6 @@ static int parse_args(int argc, char **argv, struct app_config *cfg, int report)
     cfg->max_new_tokens = 128;
     cfg->generate = 0;
     cfg->seed_preamble = 1;
-    cfg->opt_adam = 1; /* adamw is the default; --opt sgd reverts */
     cfg->lr = 1e-3f;
     cfg->wd = 0.01f;
     cfg->dim = 128;
@@ -104,14 +102,6 @@ static int parse_args(int argc, char **argv, struct app_config *cfg, int report)
             cfg->lr = strtof(val, NULL); i++;
         } else if (strcmp(arg, "--wd") == 0 && val) {
             cfg->wd = strtof(val, NULL); i++;
-        } else if (strcmp(arg, "--opt") == 0 && val) {
-            if (strcmp(val, "adamw") == 0) cfg->opt_adam = 1;
-            else if (strcmp(val, "sgd") == 0) cfg->opt_adam = 0;
-            else {
-                if (report) fprintf(stderr, "unknown optimizer: %s\n", val);
-                return -1;
-            }
-            i++;
         } else if (strcmp(arg, "--dim") == 0 && val) {
             cfg->dim = (size_t)atoi(val); i++;
         } else if (strcmp(arg, "--context") == 0 && val) {
@@ -474,19 +464,17 @@ static int run_train(const struct app_config *cfg, int rank, int nprocs) {
     }
 #endif
 
-    if (cfg->opt_adam) {
-        if (adam_init(&adam, &t) != 0) {
-            fprintf(stderr, "rank %d: adam init failed\n", rank);
-            goto done;
-        }
-#ifdef USE_GPU_MATMUL
-        /* device moments live in the pipeline; must come after gpu_pipeline_init */
-        if (gpu_pipeline_active() && gpu_adam_init() != 0) {
-            fprintf(stderr, "rank %d: device adam init failed\n", rank);
-            goto done;
-        }
-#endif
+    if (adam_init(&adam, &t) != 0) {
+        fprintf(stderr, "rank %d: adam init failed\n", rank);
+        goto done;
     }
+#ifdef USE_GPU_MATMUL
+    /* device moments live in the pipeline; must come after gpu_pipeline_init */
+    if (gpu_pipeline_active() && gpu_adam_init() != 0) {
+        fprintf(stderr, "rank %d: device adam init failed\n", rank);
+        goto done;
+    }
+#endif
 
     window = malloc(t.max_context * sizeof(*window));
     if (window == NULL) {
@@ -507,9 +495,8 @@ static int run_train(const struct app_config *cfg, int rank, int nprocs) {
     }
 
     if (rank == 0) {
-        printf("training steps=%d start_step=%d opt=%s lr=%g wd=%g save_every=%d ckpt=%s log=%s\n",
-               cfg->steps, cfg->start_step, cfg->opt_adam ? "adamw" : "sgd",
-               (double)cfg->lr, (double)cfg->wd, cfg->save_every,
+        printf("training steps=%d start_step=%d lr=%g wd=%g save_every=%d ckpt=%s log=%s\n",
+               cfg->steps, cfg->start_step, (double)cfg->lr, (double)cfg->wd, cfg->save_every,
                cfg->ckpt_path, cfg->log_path ? cfg->log_path : "(none)");
         if (nprocs > 1)
             printf("MPI ranks=%d, examples per update=%d\n", nprocs, nprocs);
@@ -564,10 +551,7 @@ static int run_train(const struct app_config *cfg, int rank, int nprocs) {
             }
         }
 #endif
-        if (cfg->opt_adam)
-            adam_step(&t, &adam, &g, cfg->lr, cfg->wd);
-        else
-            sgd_step(&t, &g, cfg->lr);
+        adam_step(&t, &adam, &g, cfg->lr, cfg->wd);
         clock_gettime(CLOCK_MONOTONIC, &step_end);
         double step_ms = (step_end.tv_sec - step_start.tv_sec) * 1e3 +
                          (step_end.tv_nsec - step_start.tv_nsec) / 1e6;

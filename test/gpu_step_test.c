@@ -31,7 +31,7 @@ static void random_ids(int *ids, size_t seq_len, size_t vocab) {
 int main(void) {
     const size_t vocab = 37, dim = 16, ctx = 24, layers = 2, heads = 2;
     const size_t seq_len = 20;
-    const float lr = 0.05f;
+    const float lr = 0.005f, wd = 0.01f;
     const int steps = 3;
 
     struct transformer cpu_t, gpu_t;
@@ -49,27 +49,34 @@ int main(void) {
     // CPU path
     struct runtime cpu_rt;
     struct grads cpu_g;
+    struct adam_state cpu_adam;
     assert(runtime_init(&cpu_rt, &cpu_t) == 0);
     assert(grads_init(&cpu_g, &cpu_t) == 0);
+    assert(adam_init(&cpu_adam, &cpu_t) == 0);
     float cpu_loss[steps];
     memset(cpu_loss, 0, sizeof(cpu_loss));
     for (int s = 0; s < steps; s++) {
         cpu_loss[s] = train_gradients(&cpu_t, &cpu_rt, &cpu_g, ids, seq_len);
         assert(isfinite(cpu_loss[s]) && cpu_loss[s] > 0.0f);
-        sgd_step(&cpu_t, &cpu_g, lr);
+        adam_step(&cpu_t, &cpu_adam, &cpu_g, lr, wd);
     }
+    adam_free(&cpu_adam);
 
-    // GPU path (train_gradients/sgd_step dispatch to the device pipeline)
+    // GPU path (train_gradients/adam_step dispatch to the device pipeline)
     struct runtime gpu_rt = {0};
     struct grads gpu_g = {0};
+    struct adam_state gpu_adam;
     assert(gpu_pipeline_init(&gpu_t) == 0);
+    assert(adam_init(&gpu_adam, &gpu_t) == 0);
+    assert(gpu_adam_init() == 0);
     float gpu_loss[steps];
     memset(gpu_loss, 0, sizeof(gpu_loss));
     for (int s = 0; s < steps; s++) {
         gpu_loss[s] = train_gradients(&gpu_t, &gpu_rt, &gpu_g, ids, seq_len);
         assert(isfinite(gpu_loss[s]) && gpu_loss[s] > 0.0f);
-        sgd_step(&gpu_t, &gpu_g, lr);
+        adam_step(&gpu_t, &gpu_adam, &gpu_g, lr, wd);
     }
+    adam_free(&gpu_adam);
     assert(gpu_sync_weights(&gpu_t) == 0);
 
     for (int s = 0; s < steps; s++) {

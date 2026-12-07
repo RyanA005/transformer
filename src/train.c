@@ -368,18 +368,6 @@ int model_backward(const struct transformer *t, struct runtime *rt,
     return 0;
 }
 
-void sgd_step(struct transformer *t, const struct grads *g, float lr) {
-#ifdef USE_GPU_MATMUL
-    if (gpu_pipeline_active()) {
-        /* weights and grads live on the device */
-        gpu_sgd_step(lr);
-        return;
-    }
-#endif
-    for (size_t i = 0; i < t->weight_count; i++)
-        t->weights[i] -= lr * g->tensors.weights[i];
-}
-
 int adam_init(struct adam_state *a, const struct transformer *t) {
     if (a == NULL || t == NULL) return -1;
     memset(a, 0, sizeof(*a));
@@ -437,13 +425,5 @@ float train_gradients(const struct transformer *t, struct runtime *rt, struct gr
 
     grads_zero(g);
     if (model_backward(t, rt, g, token_ids) != 0) return -1.0f;
-    return loss;
-}
-
-float train_step(struct transformer *t, struct runtime *rt, struct grads *g,
-                 const int *token_ids, size_t seq_len, float lr) {
-    float loss = train_gradients(t, rt, g, token_ids, seq_len);
-    if (loss < 0.0f) return -1.0f;
-    sgd_step(t, g, lr);
     return loss;
 }

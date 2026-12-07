@@ -2,7 +2,7 @@
   Full GPU training pipeline.
 
   A device-side mirror of the transformer weights, gradients, and runtime
-  activations. The whole train step (forward -> loss -> backward -> sgd)
+  activations. The whole train step (forward -> loss -> backward -> adamw)
   launches kernels on the GPU; the host only uploads the token ids and
   downloads the loss scalar.
 
@@ -462,11 +462,6 @@ __global__ static void embed_backward_kernel(const float *dres, const int *token
     d_pos[i] += dres[i];
 }
 
-__global__ static void sgd_kernel(float *w, const float *g, float lr, size_t n) {
-    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) w[i] -= lr * g[i];
-}
-
 __global__ static void adam_kernel(float *w, const float *g, float *m, float *v,
                                    float lr, float wd, float bc1, float bc2, size_t n) {
     size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -911,13 +906,6 @@ float gpu_train_gradients(const int *token_ids, size_t seq_len) {
 
     if (gpu_backward(seq_len) != 0) return -1.0f;
     return loss;
-}
-
-int gpu_sgd_step(float lr) {
-    if (!ctx.active) return -1;
-    unsigned blocks = (unsigned)((ctx.weight_count + PIPELINE_THREADS - 1) / PIPELINE_THREADS);
-    sgd_kernel<<<blocks, PIPELINE_THREADS>>>(ctx.weights, ctx.grads, lr, ctx.weight_count);
-    return check_kernel("sgd_kernel");
 }
 
 int gpu_adam_init(void) {

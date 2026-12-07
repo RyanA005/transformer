@@ -68,17 +68,21 @@ int main(void) {
     float first_loss = -1.0f;
     float last_loss = -1.0f;
     const int steps = 40;
+    struct adam_state adam;
+    assert(adam_init(&adam, &t) == 0);
     for (int step = 0; step < steps; step++) {
         size_t index = (size_t)(step % (int)ds.num_examples);
         size_t seq_len = 0;
         assert(dataset_example_window(&ds, index, max_context, window, &seq_len) == 0);
         assert(seq_len >= 2 && seq_len <= max_context);
 
-        float loss = train_step(&t, &rt, &g, window, seq_len, 0.05f);
+        float loss = train_gradients(&t, &rt, &g, window, seq_len);
         assert(loss >= 0.0f);
+        adam_step(&t, &adam, &g, 0.005f, 0.01f);
         if (step == 0) first_loss = loss;
         last_loss = loss;
     }
+    adam_free(&adam);
     assert(last_loss < first_loss);
 
     char ckpt[] = "/tmp/transformer-pipeline-XXXXXX.ckpt";

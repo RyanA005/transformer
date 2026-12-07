@@ -81,8 +81,8 @@ Add that flag permanently to your run command once it works.
 
 ## Notes
 
-- Optimizer is AdamW by default (lr 1e-3, weight decay 0.01).
-  `--opt sgd` reverts to SGD; `--wd F` tunes the decay (`--wd 0` disables).
+- Optimizer is AdamW always (β1 0.9, β2 0.95); `--wd F` tunes the decay
+  (`--wd 0` disables).
 
 - Each laptop builds its own binary (GPU arch can differ per node),
   so never copy binaries between laptops - build with `make mpi-cuda` locally.

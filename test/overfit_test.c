@@ -31,17 +31,22 @@ int main(void) {
 
     int token_ids[] = {3, 1, 4, 2};
     size_t seq_len = 4;
-    float lr = 0.05f;
+    float lr = 0.01f, wd = 0.01f;
     int steps = 200;
+
+    struct adam_state adam;
+    assert(adam_init(&adam, &t) == 0);
 
     float first_loss = -1.0f;
     float last_loss = -1.0f;
     for (int step = 0; step < steps; step++) {
-        float loss = train_step(&t, &rt, &g, token_ids, seq_len, lr);
+        float loss = train_gradients(&t, &rt, &g, token_ids, seq_len);
         assert(loss >= 0.0f);
+        adam_step(&t, &adam, &g, lr, wd);
         if (step == 0) first_loss = loss;
         last_loss = loss;
     }
+    adam_free(&adam);
     assert(last_loss < first_loss);
     assert(last_loss < 0.05f);
 

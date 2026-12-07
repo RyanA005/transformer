@@ -15,7 +15,7 @@ struct transformer;
   with no PCIe round trips.
 
   Lifecycle: gpu_pipeline_init after model_init/model_load, then
-  train_gradients/sgd_step dispatch here automatically, and
+  train_gradients/adam_step dispatch here automatically, and
   gpu_pipeline_shutdown before the model is freed.
   gpu_sync_weights copies the updated weights back to the host, which
   model_save needs before writing a checkpoint.
@@ -30,9 +30,6 @@ int gpu_pipeline_active(void);
   Returns the loss, or -1.0f on error.
 */
 float gpu_train_gradients(const int *token_ids, size_t seq_len);
-
-/* device-side w -= lr * g over every weight */
-int gpu_sgd_step(float lr);
 
 /* device-side AdamW: moments live in the pipeline, valid after gpu_adam_init */
 int gpu_adam_init(void);
