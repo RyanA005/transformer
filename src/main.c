@@ -7,6 +7,17 @@
 #include <string.h>
 #include <time.h>
 
+#ifdef _MSC_VER
+// MSVC has no clock_gettime; C11 timespec_get is close enough for step timing.
+#ifndef CLOCK_MONOTONIC
+#define CLOCK_MONOTONIC 1
+#endif
+static int clock_gettime(int clk, struct timespec *ts) {
+    (void)clk;
+    return timespec_get(ts, TIME_UTC) == TIME_UTC ? 0 : -1;
+}
+#endif
+
 #ifdef USE_MPI
 #include <mpi.h>
 #endif

@@ -31,3 +31,9 @@ archive/
 .DS_Store
 
 AGENTS.md
+
+# windows build output
+*.exe
+*.exp
+*.lib
+*.obj
