@@ -2,6 +2,7 @@
 #include "../include/helpers.h"
 #ifdef USE_GPU_MATMUL
 #include "../include/gpu_matmul.h"
+#include "../include/gpu_pipeline.h"
 #endif
 
 #include <math.h>
@@ -368,12 +369,24 @@ int model_backward(const struct transformer *t, struct runtime *rt,
 }
 
 void sgd_step(struct transformer *t, const struct grads *g, float lr) {
+#ifdef USE_GPU_MATMUL
+    if (gpu_pipeline_active()) {
+        /* weights and grads live on the device */
+        gpu_sgd_step(lr);
+        return;
+    }
+#endif
     for (size_t i = 0; i < t->weight_count; i++)
         t->weights[i] -= lr * g->tensors.weights[i];
 }
 
 float train_gradients(const struct transformer *t, struct runtime *rt, struct grads *g,
                       const int *token_ids, size_t seq_len) {
+#ifdef USE_GPU_MATMUL
+    /* whole step on the device when the pipeline is initialized */
+    if (gpu_pipeline_active())
+        return gpu_train_gradients(token_ids, seq_len);
+#endif
     if (seq_len < 2) return -1.0f;
 
     if (model_forward(t, rt, token_ids, seq_len) != 0) return -1.0f;

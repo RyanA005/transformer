@@ -18,6 +18,7 @@
 #include "train.h"
 #ifdef USE_GPU_MATMUL
 #include "gpu_matmul.h"
+#include "gpu_pipeline.h"
 #endif
 
 struct app_config {
@@ -451,6 +452,13 @@ static int run_train(const struct app_config *cfg, int rank, int nprocs) {
         goto done;
     }
 
+#ifdef USE_GPU_MATMUL
+    if (gpu_pipeline_init(&t) != 0) {
+        fprintf(stderr, "rank %d: gpu pipeline init failed\n", rank);
+        goto done;
+    }
+#endif
+
     window = malloc(t.max_context * sizeof(*window));
     if (window == NULL) {
         fprintf(stderr, "rank %d: window alloc failed\n", rank);
@@ -535,6 +543,13 @@ static int run_train(const struct app_config *cfg, int rank, int nprocs) {
         int completed = abs_step + 1;
         if ((cfg->save_every > 0 && completed % cfg->save_every == 0) ||
             step == cfg->steps - 1) {
+#ifdef USE_GPU_MATMUL
+            /* the training weights live on the device; sync before writing */
+            if (gpu_sync_weights(&t) != 0) {
+                fprintf(stderr, "weight sync failed before save at step %d\n", abs_step);
+                goto done;
+            }
+#endif
             if (model_save(&t, cfg->ckpt_path) != 0) {
                 fprintf(stderr, "model_save failed at step %d: %s\n",
                         abs_step, cfg->ckpt_path);
@@ -558,6 +573,9 @@ static int run_train(const struct app_config *cfg, int rank, int nprocs) {
 done:
     if (logf) fclose(logf);
     free(window);
+#ifdef USE_GPU_MATMUL
+    gpu_pipeline_shutdown();
+#endif
     grads_free(&g);
     runtime_free(&rt);
     model_free(&t);
