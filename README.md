@@ -47,7 +47,8 @@ python3 tools/correctness_eval.py \
   --bin ./transformer --out data/curves/correctness.csv
 ```
 
-Reports `pass_rate = passed/total`. Validation `val_loss` is still next-token
+Reports graded rates: `syntax_rate`, `link_rate`, `run_rate`, `return_rate`,
+`array_rate`, and strict `pass_rate`. Validation `val_loss` is still next-token
 cross-entropy for smooth training curves.
 
 **CUDA training**

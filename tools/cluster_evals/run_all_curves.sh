@@ -265,5 +265,5 @@ Do NOT upload checkpoints.
 Loss CSV header:
   step,loss,val_loss,seq_len,example
 Correctness CSV header:
-  step,passed,total,pass_rate,ckpt
+  step,total,generated_rate,syntax_rate,link_rate,run_rate,return_rate,array_rate,pass_rate,ckpt
 EOF

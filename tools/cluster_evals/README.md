@@ -22,14 +22,19 @@ https://drive.google.com/drive/folders/1zK-DK7rL8BNGV2H9yLrgKF1WtSorpZ2J
 
 Folder id: `1zK-DK7rL8BNGV2H9yLrgKF1WtSorpZ2J`
 
-### Two metrics
+### Metrics
 
 | Metric | Meaning | CSV |
 |--------|---------|-----|
-| `loss` / `val_loss` | next-token cross-entropy (every step) | `adamw_*_loss_*.csv`, `mpi_cuda_*_loss_*.csv` |
-| `pass_rate` | fraction of holdout examples whose **generated asm passes the dataset tests** | `correctness_*.csv` |
+| `loss` / `val_loss` | next-token cross-entropy (every step) | `*_loss_*.csv` |
+| `syntax_rate` | generated asm assembles with gcc | `correctness_*.csv` |
+| `link_rate` | assembles + links with the test driver | `correctness_*.csv` |
+| `run_rate` | linked binary runs without crash/timeout | `correctness_*.csv` |
+| `return_rate` | fraction of test-case return values that match | `correctness_*.csv` |
+| `array_rate` | fraction of mutable-array dumps that match | `correctness_*.csv` |
+| `pass_rate` | strict full-output match on saved tests | `correctness_*.csv` |
 
-Correctness is the real “does it compile/run right?” score. Validation loss is the smooth training curve.
+Validation loss is the smooth training curve. The graded correctness rates are the real “is it compiling / returning right?” picture — not just yes/no.
 
 ## What the head agent should do
 
@@ -62,14 +67,16 @@ Loss curves (header `step,loss,val_loss,seq_len,example`):
 - `adamw_cuda_1000.csv`
 - `mpi_cuda_4x_loss_1000.csv`
 
-Correctness (header `step,passed,total,pass_rate,ckpt`):
+Correctness summary (header
+`step,total,generated_rate,syntax_rate,link_rate,run_rate,return_rate,array_rate,pass_rate,ckpt`):
 
 - `correctness_serial.csv`
 - `correctness_mpi.csv`
 - `correctness_cuda.csv`
 - `correctness_mpi_cuda.csv`
 
-Optional per-example detail files `correctness_*_details.csv` may be uploaded too.
+Optional per-example detail files `correctness_*_details.csv` may be uploaded too
+(includes per-example `valid_syntax/links/runs/return_frac/array_frac/exact_pass`).
 
 ## Useful overrides
 
