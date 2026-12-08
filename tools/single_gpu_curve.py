@@ -103,7 +103,7 @@ def parse_args() -> argparse.Namespace:
             out=here / "data" / "curves" / "cuda_long.csv",
         ),
         "overfit": dict(
-            every=50, context=1024, steps=20000, val_batches=8,
+            every=500, context=1024, steps=20000, val_batches=8,
             limit=16, max_new=128, gen_timeout=90.0, subset=64,
             out=here / "data" / "curves" / "desktop_overfit.csv",
         ),
