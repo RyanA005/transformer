@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """Single-GPU train + correctness curve.
 
-Loss is recorded every step. Correctness is scored and written into the same
-CSV every --every steps. One file:
+Loss is recorded every step. Correctness is scored into the same CSV every
+--every steps. One file:
 
   step,loss,val_loss,seq_len,example,total,generated_rate,syntax_rate,
   link_rate,run_rate,return_rate,array_rate,pass_rate
 
-Training keeps running while a score is in flight. If another checkpoint
-lands before that score finishes, the older snapshot is dropped and the
-newest one is scored next, so the curve stays current.
+Training and GPU scoring share one GPU but never overlap: the trainer is
+SIGSTOP'd while correctness_eval runs generate on transformer_cuda_matmul,
+then SIGCONT'd. Scoring uses jobs=1 so only one CUDA generate loads at a time.
 """
 
 from __future__ import annotations
@@ -55,13 +55,19 @@ def parse_args() -> argparse.Namespace:
     here = Path(__file__).resolve().parents[1]
     p = argparse.ArgumentParser(description="Single-GPU loss and correctness curve")
     p.add_argument(
+        "--profile",
+        choices=("default", "overfit", "longrun"),
+        default="default",
+        help="overfit=64 examples + frequent scores; longrun=sparse scores",
+    )
+    p.add_argument(
         "--every",
         type=int,
-        default=100,
-        help="write a correctness result into the CSV every N training steps",
+        default=None,
+        help="correctness every N steps (profile default if omitted)",
     )
-    p.add_argument("--context", type=int, default=1024, help="model context length")
-    p.add_argument("--steps", type=int, default=200000)
+    p.add_argument("--context", type=int, default=None, help="model context length")
+    p.add_argument("--steps", type=int, default=None)
     p.add_argument("--dim", type=int, default=128)
     p.add_argument("--layers", type=int, default=4)
     p.add_argument("--heads", type=int, default=4)
@@ -69,18 +75,58 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--wd", type=float, default=0.01)
     p.add_argument("--seed", type=int, default=1337)
     p.add_argument("--val-ratio", type=float, default=0.1)
-    p.add_argument("--val-batches", type=int, default=64)
-    p.add_argument("--limit", type=int, default=64, help="correctness examples per score")
-    p.add_argument("--jobs", type=int, default=2, help="parallel generations on this machine")
-    p.add_argument("--max-new", type=int, default=512)
-    p.add_argument("--gen-timeout", type=float, default=240.0)
+    p.add_argument("--val-batches", type=int, default=None)
+    p.add_argument("--limit", type=int, default=None, help="correctness examples per score")
+    p.add_argument(
+        "--jobs",
+        type=int,
+        default=1,
+        help="parallel generate workers (keep 1 for GPU scoring)",
+    )
+    p.add_argument("--max-new", type=int, default=None)
+    p.add_argument("--gen-timeout", type=float, default=None)
+    p.add_argument("--subset", type=int, default=None, help="shuffle+keep N examples (0=all)")
     p.add_argument("--target", type=float, default=0.9, help="stop when every rate reaches this")
+    p.add_argument("--no-target-stop", action="store_true", help="never stop early on target rates")
     p.add_argument("--data", type=Path, default=None, help="prepared data dir (default: build from --jsonl)")
     p.add_argument("--jsonl", type=Path, default=None, help="dataset jsonl; required on a fresh checkout")
     p.add_argument("--rebuild", action="store_true", help="rebuild binaries even if they already exist")
-    p.add_argument("--out", type=Path, default=here / "data" / "curves" / "cuda_long.csv")
+    p.add_argument("--force-prepare", action="store_true", help="re-run prepare_data even if data/ exists")
+    p.add_argument("--out", type=Path, default=None)
     p.add_argument("--repo", type=Path, default=here)
-    return p.parse_args()
+    args = p.parse_args()
+
+    profiles = {
+        "default": dict(
+            every=100, context=512, steps=200000, val_batches=16,
+            limit=16, max_new=192, gen_timeout=120.0, subset=0,
+            out=here / "data" / "curves" / "cuda_long.csv",
+        ),
+        "overfit": dict(
+            every=50, context=512, steps=20000, val_batches=8,
+            limit=16, max_new=128, gen_timeout=90.0, subset=64,
+            out=here / "data" / "curves" / "desktop_overfit.csv",
+        ),
+        "longrun": dict(
+            every=500, context=512, steps=500000, val_batches=8,
+            limit=8, max_new=128, gen_timeout=90.0, subset=0,
+            out=here / "data" / "curves" / "desktop_longrun.csv",
+        ),
+    }
+    prof = profiles[args.profile]
+    for key, val in prof.items():
+        cur = getattr(args, key)
+        if cur is None:
+            setattr(args, key, val)
+    if args.jobs < 1:
+        args.jobs = 1
+    if args.jobs != 1:
+        print(
+            f"warning: --jobs {args.jobs} with GPU scoring can OOM; forcing jobs=1",
+            flush=True,
+        )
+        args.jobs = 1
+    return args
 
 
 def read_loss_rows(path: Path) -> list[list[str]]:
@@ -121,6 +167,9 @@ def need_tools() -> list[str]:
 
 
 def cuda_arch() -> str:
+    env = os.environ.get("CUDA_ARCH", "").strip()
+    if env:
+        return env
     out = subprocess.check_output(
         ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"],
         text=True,
@@ -135,58 +184,74 @@ def prepared(path: Path) -> bool:
 
 
 def ensure_data(repo: Path, args: argparse.Namespace) -> tuple[Path, Path]:
-    data = args.data
     jsonl = args.jsonl
-    if data is not None:
-        data = data.resolve()
-        if not prepared(data):
-            raise SystemExit(f"ERROR: {data} is not a prepared dataset (need meta.json tokens.bin lengths.bin vocab.txt)")
-    elif prepared(repo / "data"):
-        data = (repo / "data").resolve()
-    elif jsonl is not None:
-        data = (repo / "data").resolve()
-        print(f"preparing {jsonl} -> {data}", flush=True)
-        rc = subprocess.call(
-            [
-                sys.executable,
-                str(repo / "tools" / "prepare_data.py"),
-                str(jsonl),
-                "-o",
-                str(data),
-                "--val-ratio",
-                str(args.val_ratio),
-                "--seed",
-                str(args.seed),
-            ]
-        )
-        if rc != 0 or not prepared(data):
-            raise SystemExit("ERROR: prepare_data failed")
-    else:
-        raise SystemExit(
-            "ERROR: pass --jsonl /path/to/dataset.jsonl "
-            "(or --data pointing at a prepared directory)"
-        )
     if jsonl is None:
         raise SystemExit("ERROR: pass --jsonl /path/to/dataset.jsonl so correctness can score generations")
     jsonl = jsonl.resolve()
     if not jsonl.is_file():
         raise SystemExit(f"ERROR: jsonl not found: {jsonl}")
-    return data, jsonl
+
+    if args.data is not None:
+        data = args.data.resolve()
+    elif args.subset and args.subset > 0:
+        data = (repo / "data" / f"overfit_{args.subset}").resolve()
+    else:
+        data = (repo / "data").resolve()
+
+    need_prepare = args.force_prepare or not prepared(data)
+    if not need_prepare and args.subset and args.subset > 0:
+        # Re-prepare if an existing dir was built for a different subset size.
+        try:
+            meta = __import__("json").loads((data / "meta.json").read_text())
+            if int(meta.get("subset", meta.get("num_examples", -1))) != int(args.subset):
+                need_prepare = True
+        except (OSError, ValueError, TypeError):
+            need_prepare = True
+
+    if need_prepare:
+        print(
+            f"preparing {jsonl} -> {data}"
+            + (f" (subset={args.subset})" if args.subset else ""),
+            flush=True,
+        )
+        cmd = [
+            sys.executable,
+            str(repo / "tools" / "prepare_data.py"),
+            str(jsonl),
+            "-o",
+            str(data),
+            "--val-ratio",
+            str(args.val_ratio),
+            "--seed",
+            str(args.seed),
+        ]
+        if args.subset and args.subset > 0:
+            cmd.extend(["--subset", str(args.subset)])
+        rc = subprocess.call(cmd)
+        if rc != 0 or not prepared(data):
+            raise SystemExit("ERROR: prepare_data failed")
+    elif not prepared(data):
+        raise SystemExit(
+            f"ERROR: {data} is not a prepared dataset "
+            "(need meta.json tokens.bin lengths.bin vocab.txt)"
+        )
+    score_jsonl = jsonl
+    subset_jsonl = data / "subset.jsonl"
+    if args.subset and args.subset > 0 and subset_jsonl.is_file():
+        score_jsonl = subset_jsonl
+    return data, score_jsonl
 
 
 def ensure_bins(repo: Path, rebuild: bool) -> None:
     train_bin = repo / "transformer_cuda_matmul"
-    gen_bin = repo / "transformer"
-    if not rebuild and train_bin.is_file() and gen_bin.is_file():
+    if not rebuild and train_bin.is_file():
         return
     arch = cuda_arch()
-    print(f"building CPU binary and CUDA binary for {arch}", flush=True)
-    if subprocess.call(["make", "-j", str(os.cpu_count() or 1)], cwd=repo) != 0:
-        raise SystemExit("ERROR: make failed")
-    if subprocess.call(["make", "cuda-matmul", f"CUDA_ARCH={arch}"], cwd=repo) != 0:
+    print(f"building CUDA binary for {arch}", flush=True)
+    if subprocess.call(["make", "cuda-matmul", f"CUDA_ARCH={arch}", "-j", str(os.cpu_count() or 1)], cwd=repo) != 0:
         raise SystemExit("ERROR: make cuda-matmul failed")
-    if not train_bin.is_file() or not gen_bin.is_file():
-        raise SystemExit("ERROR: build did not produce transformer and transformer_cuda_matmul")
+    if not train_bin.is_file():
+        raise SystemExit("ERROR: build did not produce transformer_cuda_matmul")
 
 
 def rates_met(score: dict[str, str], target: float) -> bool:
@@ -194,6 +259,24 @@ def rates_met(score: dict[str, str], target: float) -> bool:
         return all(float(score[name]) >= target for name in TARGET_RATES)
     except (KeyError, ValueError):
         return False
+
+
+def stop_trainer(proc: subprocess.Popen[str]) -> None:
+    if proc.poll() is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGSTOP)
+    except ProcessLookupError:
+        pass
+
+
+def cont_trainer(proc: subprocess.Popen[str]) -> None:
+    if proc.poll() is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGCONT)
+    except ProcessLookupError:
+        pass
 
 
 def main() -> int:
@@ -222,8 +305,8 @@ def main() -> int:
         print(exc, file=sys.stderr)
         return 1
 
-    train_bin = repo / "transformer_cuda_matmul"
-    gen_bin = repo / "transformer"
+    # Train + generate share the same CUDA binary; never overlap on the GPU.
+    gpu_bin = repo / "transformer_cuda_matmul"
     eval_py = repo / "tools" / "correctness_eval.py"
     log_dir = repo / "logs"
     log_dir.mkdir(parents=True, exist_ok=True)
@@ -237,7 +320,7 @@ def main() -> int:
     loss_csv.unlink(missing_ok=True)
 
     cmd = [
-        str(train_bin),
+        str(gpu_bin),
         "--data", str(args.data),
         "--val-ratio", str(args.val_ratio),
         "--val-every", "1",
@@ -255,8 +338,10 @@ def main() -> int:
         "--log", str(loss_csv),
     ]
     print(
-        f"single-gpu curve every={args.every} context={args.context} "
-        f"steps={args.steps} out={args.out}",
+        f"single-gpu curve profile={args.profile} every={args.every} "
+        f"context={args.context} steps={args.steps} subset={args.subset} "
+        f"limit={args.limit} max_new={args.max_new} gpu_score=1 "
+        f"out={args.out}",
         flush=True,
     )
     train_f = open(train_log, "w")
@@ -266,9 +351,17 @@ def main() -> int:
         stderr=subprocess.STDOUT,
         start_new_session=True,
     )
+    trainer_stopped = False
 
     def kill_trainer() -> None:
+        nonlocal trainer_stopped
         if proc.poll() is None:
+            try:
+                # CONT first so a stopped group still receives TERM.
+                os.killpg(proc.pid, signal.SIGCONT)
+            except ProcessLookupError:
+                pass
+            trainer_stopped = False
             try:
                 os.killpg(proc.pid, signal.SIGTERM)
             except ProcessLookupError:
@@ -299,6 +392,7 @@ def main() -> int:
             published = len(rows)
 
     def start_score(step: str, snap: Path) -> subprocess.Popen[str]:
+        nonlocal trainer_stopped
         rows = read_loss_rows(loss_csv)
         match = next((r for r in rows if r[0] == step), None)
         loss = match[1] if match else ""
@@ -306,18 +400,21 @@ def main() -> int:
         seq = match[3] if match else ""
         example = match[4] if match else ""
         score_out.unlink(missing_ok=True)
+        # Free the GPU: freeze training before CUDA generate starts.
+        stop_trainer(proc)
+        trainer_stopped = True
         command = [
             sys.executable, "-u", str(eval_py),
             "--ckpt", str(snap),
             "--data", str(args.data),
             "--jsonl", str(args.jsonl),
-            "--bin", str(gen_bin),
+            "--bin", str(gpu_bin),
             "--val-ratio", str(args.val_ratio),
             "--seed", str(args.seed),
             "--limit", str(args.limit),
             "--max-new", str(args.max_new),
             "--gen-timeout", str(args.gen_timeout),
-            "--jobs", str(args.jobs),
+            "--jobs", "1",
             "--step", step,
             "--loss", loss,
             "--val-loss", val,
@@ -326,7 +423,7 @@ def main() -> int:
             "--oracle-cache", str(oracle),
             "--out", str(score_out),
         ]
-        print(f"scoring step {step}", flush=True)
+        print(f"scoring step {step} (GPU, train paused)", flush=True)
         return subprocess.Popen(
             command,
             stdout=score_log,
@@ -358,12 +455,13 @@ def main() -> int:
                         step = str(completed - 1)
                         snap = snap_dir / f"{int(step):08d}.ckpt"
                         try:
-                            # The trainer overwrites one checkpoint path.
                             data = ckpt.read_bytes()
                             snap.write_bytes(data)
                         except OSError as exc:
                             print(f"ERROR: snapshot failed: {exc}", flush=True)
                             continue
+                        # With train paused during scores we rarely stack pending;
+                        # still keep only the newest if one races in.
                         if pending is not None and pending[0] != step:
                             pending[1].unlink(missing_ok=True)
                             print(f"skip stale snapshot step {pending[0]}", flush=True)
@@ -388,7 +486,7 @@ def main() -> int:
                             f"pass={score.get('pass_rate')}",
                             flush=True,
                         )
-                        if rates_met(score, args.target):
+                        if not args.no_target_stop and rates_met(score, args.target):
                             print(
                                 f"STOP: correctness target met step={scoring_step}",
                                 flush=True,
@@ -410,6 +508,10 @@ def main() -> int:
                 scoring = None
                 scoring_step = None
                 scoring_snap = None
+                if trainer_stopped:
+                    cont_trainer(proc)
+                    trainer_stopped = False
+                    print("train resumed", flush=True)
 
             if scoring is None and pending is not None:
                 scoring_step, scoring_snap = pending

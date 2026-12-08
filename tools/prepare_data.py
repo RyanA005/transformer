@@ -219,10 +219,11 @@ def prepare(
     *,
     val_ratio: float = 0.0,
     seed: int = 1337,
+    subset: int = 0,
 ) -> dict:
     out_dir.mkdir(parents=True, exist_ok=True)
     vocab = Vocab()
-    examples: list[list[int]] = []
+    rows: list[dict] = []
 
     with dataset_path.open("r", encoding="utf-8") as src:
         for line_no, line in enumerate(src, 1):
@@ -236,11 +237,28 @@ def prepare(
 
             if "c" not in row or "asm" not in row:
                 raise SystemExit(f"missing c/asm fields at line {line_no}")
+            rows.append(row)
 
-            ids = build_example_ids(row["c"], row["asm"], vocab, grow=True)
-            if not ids:
-                continue
+    if subset > 0:
+        if subset < 2:
+            raise SystemExit("--subset must be >= 2 (need train and val)")
+        rng = random.Random(seed)
+        rng.shuffle(rows)
+        if subset < len(rows):
+            rows = rows[:subset]
+
+    examples: list[list[int]] = []
+    for row in rows:
+        ids = build_example_ids(row["c"], row["asm"], vocab, grow=True)
+        if ids:
             examples.append(ids)
+
+    if subset > 0:
+        # Keep the exact overfit slice for correctness scoring.
+        subset_jsonl = out_dir / "subset.jsonl"
+        with subset_jsonl.open("w", encoding="utf-8") as out:
+            for row in rows:
+                out.write(json.dumps(row, ensure_ascii=False) + "\n")
 
     lengths = [len(ids) for ids in examples]
     token_count = sum(lengths)
@@ -256,6 +274,7 @@ def prepare(
     )
     full_meta["val_ratio"] = val_ratio
     full_meta["seed"] = seed
+    full_meta["subset"] = subset if subset > 0 else num_examples
 
     if val_ratio > 0.0:
         if not (0.0 < val_ratio < 1.0):
@@ -336,6 +355,12 @@ def main(argv: list[str] | None = None) -> int:
         default=1337,
         help="shuffle seed used when --val-ratio > 0 (default: 1337)",
     )
+    parser.add_argument(
+        "--subset",
+        type=int,
+        default=0,
+        help="if >0, shuffle then keep only this many examples (overfit sets)",
+    )
     args = parser.parse_args(argv)
 
     if not args.dataset.is_file():
@@ -344,8 +369,17 @@ def main(argv: list[str] | None = None) -> int:
     if args.val_ratio < 0.0 or args.val_ratio >= 1.0:
         print("--val-ratio must be in [0, 1)", file=sys.stderr)
         return 1
+    if args.subset < 0:
+        print("--subset must be >= 0", file=sys.stderr)
+        return 1
 
-    meta = prepare(args.dataset, args.out, val_ratio=args.val_ratio, seed=args.seed)
+    meta = prepare(
+        args.dataset,
+        args.out,
+        val_ratio=args.val_ratio,
+        seed=args.seed,
+        subset=args.subset,
+    )
     print(
         f"wrote {meta['num_examples']} examples, "
         f"{meta['token_count']} tokens, "
