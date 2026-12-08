@@ -2,6 +2,22 @@
 
 This project is a full transformer written from scratch in C.
 
+**Fresh laptop, one GPU**
+
+Install `gcc`, `make`, `python3`, the NVIDIA driver, and `nvcc`. The dataset
+is not in git. Then:
+
+```sh
+git clone --branch testing/validation-curve https://github.com/RyanA005/transformer.git
+cd transformer
+python3 tools/single_gpu_curve.py --jsonl /path/to/dataset.jsonl
+```
+
+That builds for this GPU, prepares `data/` from the jsonl, and trains.
+Loss is written every step. Correctness is written into the same CSV every
+100 steps (`--every N` changes that). Context defaults to 1024. The file is
+`data/curves/cuda_long.csv`.
+
 
 **Prepare data**
 

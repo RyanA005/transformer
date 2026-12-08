@@ -18,6 +18,7 @@ transformer_cuda_matmul
 *.bin
 *.ckpt
 archive/
+/logs/
 
 # prepared data
 /data/*
