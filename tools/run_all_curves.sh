@@ -1,25 +1,35 @@
 #!/usr/bin/env bash
-# One-shot: build + regenerate serial / mpi / cuda / mpi+cuda train+val CSVs.
-# Eval runs every step (smooth curves). Slow is expected.
+# One-shot laptop-cluster curve regen.
 #
-#   chmod +x tools/run_all_curves.sh
-#   ./tools/run_all_curves.sh
+# Fresh clone into ~/evals (default), build all binaries, then regenerate
+# serial / mpi / cuda / mpi+cuda train+val CSVs. Eval every step = smooth
+# (and slow) curves.
 #
-# Optional env overrides before running:
-#   REPO=/home/gpgpup/project_sync
+# From anywhere:
+#   curl -fsSL https://raw.githubusercontent.com/RyanA005/transformer/testing/validation-curve/tools/run_all_curves.sh | bash
+#
+# Or after clone:
+#   ~/evals/transformer/tools/run_all_curves.sh
+#
+# Useful env:
+#   EVALS_DIR=~/evals
+#   REPO_URL=https://github.com/RyanA005/transformer.git
+#   BRANCH=testing/validation-curve
 #   DATA=/home/gpgpup/project/data_big
-#   HOSTFILE=$HOME/hosts
-#   NP=4
-#   OUT=$HOME/test_runs/curves
-#   SKIP_SERIAL=1 SKIP_MPI=1 SKIP_CUDA=1 SKIP_MPI_CUDA=1
+#   HOSTFILE=~/hosts NP=4
+#   SKIP_CLONE=1 SKIP_SERIAL=1 SKIP_MPI=1 SKIP_CUDA=1 SKIP_MPI_CUDA=1
 #   STEPS_SERIAL=1000 STEPS_MPI=250 STEPS_CUDA=1000 STEPS_MPI_CUDA=1000
 
 set -euo pipefail
 
-REPO="${REPO:-$(cd "$(dirname "$0")/.." && pwd)}"
-cd "$REPO"
+EVALS_DIR="${EVALS_DIR:-$HOME/evals}"
+REPO_URL="${REPO_URL:-https://github.com/RyanA005/transformer.git}"
+BRANCH="${BRANCH:-testing/validation-curve}"
+SKIP_CLONE="${SKIP_CLONE:-0}"
 
-DATA="${DATA:-$REPO/data_big}"
+REPO="${REPO:-$EVALS_DIR/transformer}"
+
+DATA="${DATA:-/home/gpgpup/project/data_big}"
 HOSTFILE="${HOSTFILE:-$HOME/hosts}"
 NP="${NP:-4}"
 OUT="${OUT:-$REPO/data/curves}"
@@ -49,11 +59,31 @@ BUILD="${BUILD:-1}"
 
 export PATH="/usr/lib64/openmpi/bin:${PATH:-}"
 
-mkdir -p "$OUT" "$CKPT_DIR"
-
 die() { echo "ERROR: $*" >&2; exit 1; }
 have() { command -v "$1" >/dev/null 2>&1; }
 log() { printf '\n======== %s ========\n' "$*"; }
+
+# --- clone / update into ~/evals -------------------------------------------
+if [[ "$SKIP_CLONE" != 1 ]]; then
+  have git || die "git missing"
+  mkdir -p "$EVALS_DIR"
+  if [[ -d "$REPO/.git" ]]; then
+    log "updating existing clone $REPO ($BRANCH)"
+    git -C "$REPO" fetch origin
+    git -C "$REPO" checkout "$BRANCH"
+    git -C "$REPO" pull --ff-only origin "$BRANCH"
+  else
+    log "cloning $REPO_URL → $REPO ($BRANCH)"
+    rm -rf "$REPO"
+    git clone --branch "$BRANCH" "$REPO_URL" "$REPO"
+  fi
+fi
+
+cd "$REPO"
+OUT="${OUT:-$REPO/data/curves}"
+CKPT_DIR="${CKPT_DIR:-$REPO/checkpoints/curves}"
+WD="${WD:-$REPO}"
+mkdir -p "$OUT" "$CKPT_DIR"
 
 [[ -d "$DATA" ]] || die "data dir missing: $DATA (set DATA=...)"
 [[ -f "$DATA/meta.json" && -f "$DATA/tokens.bin" && -f "$DATA/lengths.bin" ]] \
@@ -75,7 +105,7 @@ log "repo=$REPO"
 log "data=$DATA out=$OUT np=$NP val_every=$VAL_EVERY val_batches=$VAL_BATCHES"
 
 if [[ "$BUILD" == 1 ]]; then
-  log "building binaries"
+  log "building binaries in $REPO"
   [[ "$SKIP_SERIAL" == 1 ]] || make -j"$(nproc)"
   [[ "$SKIP_MPI" == 1 ]] || { have mpicc || die "mpicc missing"; make mpi; }
   if [[ "$SKIP_CUDA" != 1 || "$SKIP_MPI_CUDA" != 1 ]]; then
@@ -125,6 +155,8 @@ if [[ "$SKIP_MPI_CUDA" != 1 ]]; then
   have mpirun || die "mpirun missing"
   [[ -f "$HOSTFILE" ]] || die "hostfile missing: $HOSTFILE"
   [[ -x ./transformer_mpi_cuda ]] || die "./transformer_mpi_cuda missing — make mpi-cuda"
+  # For multi-node, every laptop needs the same binary under WD.
+  # Prefer running after this script has been cloned on each node, or rsync REPO.
   time mpirun --hostfile "$HOSTFILE" -np "$NP" --wd "$WD" \
     --mca coll_tuned_use_dynamic_rules 1 \
     --mca coll_tuned_allreduce_algorithm 4 \
@@ -139,3 +171,4 @@ ls -la "$OUT"/*.csv
 echo
 echo "Plot loss + val_loss vs step from those files."
 echo "Header: step,loss,val_loss,seq_len,example"
+echo "Clone lives at: $REPO"
