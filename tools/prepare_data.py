@@ -240,21 +240,22 @@ def prepare(
                 raise SystemExit(f"missing c/asm fields at line {line_no}")
             rows.append(row)
 
-    # Encode first so we can filter by full example length (fits in context).
-    encoded: list[tuple[dict, list[int]]] = []
+    def example_token_len(c_src: str, asm_src: str) -> int:
+        # <c> + c tokens + <asm> + asm tokens + <eos>
+        return 1 + len(split_tokens(c_src)) + 1 + len(split_tokens(asm_src)) + 1
+
+    fitting: list[dict] = []
     skipped_long = 0
     for row in rows:
-        ids = build_example_ids(row["c"], row["asm"], vocab, grow=True)
-        if not ids:
-            continue
-        if max_len > 0 and len(ids) > max_len:
+        n = example_token_len(row["c"], row["asm"])
+        if max_len > 0 and n > max_len:
             skipped_long += 1
             continue
-        encoded.append((row, ids))
+        fitting.append(row)
 
     if max_len > 0:
         print(
-            f"max_len={max_len}: kept {len(encoded)} examples, "
+            f"max_len={max_len}: kept {len(fitting)} examples, "
             f"skipped {skipped_long} longer than context",
             flush=True,
         )
@@ -262,17 +263,21 @@ def prepare(
     if subset > 0:
         if subset < 2:
             raise SystemExit("--subset must be >= 2 (need train and val)")
-        if len(encoded) < subset:
+        if len(fitting) < subset:
             raise SystemExit(
-                f"only {len(encoded)} examples fit max_len={max_len}, "
+                f"only {len(fitting)} examples fit max_len={max_len}, "
                 f"need subset={subset} (raise --context / --max-len)"
             )
         rng = random.Random(seed)
-        rng.shuffle(encoded)
-        encoded = encoded[:subset]
+        rng.shuffle(fitting)
+        fitting = fitting[:subset]
 
-    rows = [row for row, _ in encoded]
-    examples = [ids for _, ids in encoded]
+    rows = fitting
+    examples: list[list[int]] = []
+    for row in rows:
+        ids = build_example_ids(row["c"], row["asm"], vocab, grow=True)
+        if ids:
+            examples.append(ids)
 
     if subset > 0:
         # Keep the exact overfit slice for correctness scoring.
