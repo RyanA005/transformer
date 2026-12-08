@@ -1,10 +1,12 @@
 #include "gpu_matmul.h"
 
+#include <cublas_v2.h>
 #include <cuda_runtime.h>
 
 #include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 
 #define TILE_SIZE 16
 
@@ -14,6 +16,10 @@ static float *device_c;
 static size_t device_a_capacity;
 static size_t device_b_capacity;
 static size_t device_c_capacity;
+
+static cublasHandle_t cublas_handle;
+static int cublas_ready;
+static int use_cublas = 1; /* set TRANSFORMER_NO_CUBLAS=1 to force tiled kernel */
 
 __global__ static void matmul_device_kernel(const float *a, const float *b, float *c,
                                             size_t m, size_t k, size_t n,
@@ -68,6 +74,29 @@ static int report_cuda_error(const char *operation, cudaError_t error) {
     return -1;
 }
 
+static int report_cublas_error(const char *operation, cublasStatus_t status) {
+    if (status == CUBLAS_STATUS_SUCCESS) return 0;
+    fprintf(stderr, "%s failed: cublas status %d\n", operation, (int)status);
+    return -1;
+}
+
+static int ensure_cublas(void) {
+    if (cublas_ready) return 0;
+    const char *no = getenv("TRANSFORMER_NO_CUBLAS");
+    if (no != NULL && no[0] != '\0' && no[0] != '0') {
+        use_cublas = 0;
+        cublas_ready = 1;
+        return 0;
+    }
+    cublasStatus_t st = cublasCreate(&cublas_handle);
+    if (report_cublas_error("cublasCreate", st) != 0) return -1;
+    /* Allow TF32-like paths on newer cards; 1660 Ti ignores this harmlessly. */
+    cublasSetMathMode(cublas_handle, CUBLAS_DEFAULT_MATH);
+    use_cublas = 1;
+    cublas_ready = 1;
+    return 0;
+}
+
 static int ensure_capacity(float **buffer, size_t *capacity, size_t count,
                            const char *operation) {
     if (*capacity >= count) return 0;
@@ -86,18 +115,48 @@ static int ensure_capacity(float **buffer, size_t *capacity, size_t count,
     return 0;
 }
 
-extern "C" int matmul_device(const float *a, const float *b, float *c,
-                             size_t m, size_t k, size_t n,
-                             enum matmul_operation op_a,
-                             enum matmul_operation op_b,
-                             int accumulate) {
-    if (a == NULL || b == NULL || c == NULL || m == 0 || k == 0 || n == 0)
-        return -1;
-    if ((op_a != MATMUL_NORMAL && op_a != MATMUL_TRANSPOSE) ||
-        (op_b != MATMUL_NORMAL && op_b != MATMUL_TRANSPOSE)) return -1;
-    if (m > SIZE_MAX / k || k > SIZE_MAX / n || m > SIZE_MAX / n)
-        return -1;
+/*
+  Row-major C = op(A) @ op(B) via cuBLAS column-major identity:
+    C_row = A_row * B_row  <=>  cublas(N,N; n,m,k; B,n; A,k; C,n)
+*/
+static int matmul_device_cublas(const float *a, const float *b, float *c,
+                               size_t m, size_t k, size_t n,
+                               enum matmul_operation op_a,
+                               enum matmul_operation op_b,
+                               int accumulate) {
+    if (ensure_cublas() != 0) return -1;
+    if (!use_cublas) return 1; /* signal caller to use tiled kernel */
 
+    cublasOperation_t trans_a =
+        (op_a == MATMUL_TRANSPOSE) ? CUBLAS_OP_T : CUBLAS_OP_N;
+    cublasOperation_t trans_b =
+        (op_b == MATMUL_TRANSPOSE) ? CUBLAS_OP_T : CUBLAS_OP_N;
+
+    int lda = (op_a == MATMUL_TRANSPOSE) ? (int)m : (int)k;
+    int ldb = (op_b == MATMUL_TRANSPOSE) ? (int)k : (int)n;
+    int ldc = (int)n;
+
+    const float alpha = 1.0f;
+    const float beta = accumulate ? 1.0f : 0.0f;
+
+    /* Note argument swap and (n,m,k) for row-major. */
+    cublasStatus_t st = cublasSgemm(
+        cublas_handle,
+        trans_b, trans_a,
+        (int)n, (int)m, (int)k,
+        &alpha,
+        b, ldb,
+        a, lda,
+        &beta,
+        c, ldc);
+    return report_cublas_error("cublasSgemm", st);
+}
+
+static int matmul_device_tiled(const float *a, const float *b, float *c,
+                               size_t m, size_t k, size_t n,
+                               enum matmul_operation op_a,
+                               enum matmul_operation op_b,
+                               int accumulate) {
     size_t grid_x = (n - 1) / TILE_SIZE + 1;
     size_t grid_y = (m - 1) / TILE_SIZE + 1;
     if (grid_x > UINT_MAX || grid_y > UINT_MAX) return -1;
@@ -110,6 +169,25 @@ extern "C" int matmul_device(const float *a, const float *b, float *c,
     if (report_cuda_error("matmul_device_kernel", cudaGetLastError()) != 0)
         return -1;
     return 0;
+}
+
+extern "C" int matmul_device(const float *a, const float *b, float *c,
+                             size_t m, size_t k, size_t n,
+                             enum matmul_operation op_a,
+                             enum matmul_operation op_b,
+                             int accumulate) {
+    if (a == NULL || b == NULL || c == NULL || m == 0 || k == 0 || n == 0)
+        return -1;
+    if ((op_a != MATMUL_NORMAL && op_a != MATMUL_TRANSPOSE) ||
+        (op_b != MATMUL_NORMAL && op_b != MATMUL_TRANSPOSE)) return -1;
+    if (m > INT_MAX || k > INT_MAX || n > INT_MAX) return -1;
+    if (m > SIZE_MAX / k || k > SIZE_MAX / n || m > SIZE_MAX / n)
+        return -1;
+
+    int rc = matmul_device_cublas(a, b, c, m, k, n, op_a, op_b, accumulate);
+    if (rc == 0) return 0;
+    if (rc < 0) return -1; /* hard cuBLAS failure */
+    return matmul_device_tiled(a, b, c, m, k, n, op_a, op_b, accumulate);
 }
 
 extern "C" int matmul_kernel(const float *a, const float *b, float *c,
@@ -151,6 +229,12 @@ extern "C" int matmul_kernel(const float *a, const float *b, float *c,
 }
 
 extern "C" void matmul_kernel_shutdown(void) {
+    if (cublas_ready && use_cublas && cublas_handle != NULL) {
+        cublasDestroy(cublas_handle);
+        cublas_handle = NULL;
+    }
+    cublas_ready = 0;
+
     if (device_a != NULL) cudaFree(device_a);
     if (device_b != NULL) cudaFree(device_b);
     if (device_c != NULL) cudaFree(device_c);

@@ -55,13 +55,19 @@ def parse_args() -> argparse.Namespace:
     here = Path(__file__).resolve().parents[1]
     p = argparse.ArgumentParser(description="Single-GPU loss and correctness curve")
     p.add_argument(
+        "--profile",
+        choices=("default", "overfit", "longrun"),
+        default="default",
+        help="overfit=tiny set + frequent scores; longrun=500k-ready cheap evals",
+    )
+    p.add_argument(
         "--every",
         type=int,
-        default=100,
-        help="write a correctness result into the CSV every N training steps",
+        default=None,
+        help="correctness every N steps (profile default if omitted)",
     )
-    p.add_argument("--context", type=int, default=1024, help="model context length")
-    p.add_argument("--steps", type=int, default=200000)
+    p.add_argument("--context", type=int, default=None, help="model context length")
+    p.add_argument("--steps", type=int, default=None)
     p.add_argument("--dim", type=int, default=128)
     p.add_argument("--layers", type=int, default=4)
     p.add_argument("--heads", type=int, default=4)
@@ -69,18 +75,49 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--wd", type=float, default=0.01)
     p.add_argument("--seed", type=int, default=1337)
     p.add_argument("--val-ratio", type=float, default=0.1)
-    p.add_argument("--val-batches", type=int, default=64)
-    p.add_argument("--limit", type=int, default=64, help="correctness examples per score")
-    p.add_argument("--jobs", type=int, default=2, help="parallel generations on this machine")
-    p.add_argument("--max-new", type=int, default=512)
-    p.add_argument("--gen-timeout", type=float, default=240.0)
+    p.add_argument("--val-every", type=int, default=None, help="CE val frequency (1=every step)")
+    p.add_argument("--val-batches", type=int, default=None)
+    p.add_argument("--limit", type=int, default=None, help="correctness examples per score")
+    p.add_argument("--jobs", type=int, default=None, help="parallel generations on this machine")
+    p.add_argument("--max-new", type=int, default=None)
+    p.add_argument("--max-c-chars", type=int, default=None, help="only score short C for speed")
+    p.add_argument("--gen-timeout", type=float, default=None)
+    p.add_argument("--subset", type=int, default=0, help="if >0, train on first N jsonl rows only")
     p.add_argument("--target", type=float, default=0.9, help="stop when every rate reaches this")
+    p.add_argument("--no-target-stop", action="store_true", help="never early-stop on correctness")
     p.add_argument("--data", type=Path, default=None, help="prepared data dir (default: build from --jsonl)")
     p.add_argument("--jsonl", type=Path, default=None, help="dataset jsonl; required on a fresh checkout")
     p.add_argument("--rebuild", action="store_true", help="rebuild binaries even if they already exist")
     p.add_argument("--out", type=Path, default=here / "data" / "curves" / "cuda_long.csv")
     p.add_argument("--repo", type=Path, default=here)
-    return p.parse_args()
+    args = p.parse_args()
+
+    # Profile defaults aimed at a 1660 Ti desktop: context 512, cheap evals.
+    profiles = {
+        "default": dict(
+            every=100, context=512, steps=200000, val_every=10, val_batches=16,
+            limit=16, jobs=max(2, (os.cpu_count() or 4) // 2), max_new=192,
+            max_c_chars=400, gen_timeout=60.0, subset=0,
+        ),
+        "overfit": dict(
+            every=50, context=512, steps=20000, val_every=5, val_batches=8,
+            limit=32, jobs=max(2, (os.cpu_count() or 4) // 2), max_new=192,
+            max_c_chars=400, gen_timeout=60.0, subset=64,
+        ),
+        "longrun": dict(
+            every=500, context=512, steps=500000, val_every=25, val_batches=8,
+            limit=12, jobs=max(2, (os.cpu_count() or 4) // 2), max_new=160,
+            max_c_chars=350, gen_timeout=45.0, subset=0,
+        ),
+    }
+    prof = profiles[args.profile]
+    for key, val in prof.items():
+        cur = getattr(args, key)
+        if cur is None:
+            setattr(args, key, val)
+    if args.profile == "overfit" and not args.subset:
+        args.subset = 64
+    return args
 
 
 def read_loss_rows(path: Path) -> list[list[str]]:
@@ -134,17 +171,49 @@ def prepared(path: Path) -> bool:
     return all((path / name).is_file() for name in ("meta.json", "tokens.bin", "lengths.bin", "vocab.txt"))
 
 
+def maybe_subset_jsonl(repo: Path, jsonl: Path, subset: int) -> Path:
+    if subset <= 0:
+        return jsonl
+    out = repo / "data" / f"subset_{subset}.jsonl"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    if out.is_file() and out.stat().st_mtime >= jsonl.stat().st_mtime:
+        return out
+    n = 0
+    with jsonl.open() as src, out.open("w") as dst:
+        for line in src:
+            if not line.strip():
+                continue
+            dst.write(line if line.endswith("\n") else line + "\n")
+            n += 1
+            if n >= subset:
+                break
+    if n == 0:
+        raise SystemExit(f"ERROR: subset copy got 0 rows from {jsonl}")
+    print(f"subset jsonl: {n} rows -> {out}", flush=True)
+    return out
+
+
 def ensure_data(repo: Path, args: argparse.Namespace) -> tuple[Path, Path]:
+    if args.jsonl is None:
+        raise SystemExit("ERROR: pass --jsonl /path/to/dataset.jsonl so correctness can score generations")
+    jsonl = args.jsonl.resolve()
+    if not jsonl.is_file():
+        raise SystemExit(f"ERROR: jsonl not found: {jsonl}")
+    jsonl = maybe_subset_jsonl(repo, jsonl, int(args.subset or 0))
+
     data = args.data
-    jsonl = args.jsonl
     if data is not None:
         data = data.resolve()
         if not prepared(data):
-            raise SystemExit(f"ERROR: {data} is not a prepared dataset (need meta.json tokens.bin lengths.bin vocab.txt)")
-    elif prepared(repo / "data"):
-        data = (repo / "data").resolve()
-    elif jsonl is not None:
-        data = (repo / "data").resolve()
+            raise SystemExit(
+                f"ERROR: {data} is not a prepared dataset "
+                "(need meta.json tokens.bin lengths.bin vocab.txt)"
+            )
+        return data, jsonl
+
+    # Always rebuild data when using a subset so train/eval stay aligned.
+    data = (repo / "data").resolve()
+    if int(args.subset or 0) > 0 or not prepared(data):
         print(f"preparing {jsonl} -> {data}", flush=True)
         rc = subprocess.call(
             [
@@ -161,16 +230,6 @@ def ensure_data(repo: Path, args: argparse.Namespace) -> tuple[Path, Path]:
         )
         if rc != 0 or not prepared(data):
             raise SystemExit("ERROR: prepare_data failed")
-    else:
-        raise SystemExit(
-            "ERROR: pass --jsonl /path/to/dataset.jsonl "
-            "(or --data pointing at a prepared directory)"
-        )
-    if jsonl is None:
-        raise SystemExit("ERROR: pass --jsonl /path/to/dataset.jsonl so correctness can score generations")
-    jsonl = jsonl.resolve()
-    if not jsonl.is_file():
-        raise SystemExit(f"ERROR: jsonl not found: {jsonl}")
     return data, jsonl
 
 
@@ -240,7 +299,7 @@ def main() -> int:
         str(train_bin),
         "--data", str(args.data),
         "--val-ratio", str(args.val_ratio),
-        "--val-every", "1",
+        "--val-every", str(args.val_every),
         "--val-batches", str(args.val_batches),
         "--lr", str(args.lr),
         "--wd", str(args.wd),
@@ -255,8 +314,10 @@ def main() -> int:
         "--log", str(loss_csv),
     ]
     print(
-        f"single-gpu curve every={args.every} context={args.context} "
-        f"steps={args.steps} out={args.out}",
+        f"single-gpu curve profile={args.profile} every={args.every} "
+        f"context={args.context} steps={args.steps} val_every={args.val_every} "
+        f"limit={args.limit} jobs={args.jobs} max_new={args.max_new} "
+        f"out={args.out}",
         flush=True,
     )
     train_f = open(train_log, "w")
@@ -316,8 +377,10 @@ def main() -> int:
             "--seed", str(args.seed),
             "--limit", str(args.limit),
             "--max-new", str(args.max_new),
+            "--max-c-chars", str(args.max_c_chars),
             "--gen-timeout", str(args.gen_timeout),
             "--jobs", str(args.jobs),
+            "--prefer-short",
             "--step", step,
             "--loss", loss,
             "--val-loss", val,
@@ -388,7 +451,7 @@ def main() -> int:
                             f"pass={score.get('pass_rate')}",
                             flush=True,
                         )
-                        if rates_met(score, args.target):
+                        if (not args.no_target_stop) and rates_met(score, args.target):
                             print(
                                 f"STOP: correctness target met step={scoring_step}",
                                 flush=True,

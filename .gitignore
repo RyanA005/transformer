@@ -7,6 +7,7 @@ transformer_cuda_matmul
 /test/overfit_test
 /test/pipeline_test
 /test/gpu_matmul_test
+/test/validation_test
 /build/
 *.o
 

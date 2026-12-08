@@ -3,7 +3,8 @@ MPICC ?= mpicc
 NVCC ?= nvcc
 CFLAGS = -Wall -Wextra -O2 -Iinclude
 LDFLAGS = -lm
-CUDA_ARCH ?= sm_50
+CUDA_ARCH ?= sm_75
+CUDA_LIBS = -lcudart -lcublas
 
 SRC = src/main.c src/helpers.c src/model.c src/normalization.c src/train.c src/tokenizer.c src/dataset.c
 LIB_SRC = src/helpers.c src/model.c src/normalization.c src/train.c src/tokenizer.c
@@ -59,10 +60,10 @@ $(MPI_CUDA_BUILD)/%.o: src/%.c
 	$(MPICC) $(CFLAGS) -DUSE_MPI -DUSE_GPU_MATMUL -c $< -o $@
 
 $(MPI_CUDA_BIN): $(MPI_CUDA_C_OBJS) $(CUDA_KERNEL_OBJ) $(CUDA_PIPELINE_OBJ)
-	$(MPICC) -o $@ $^ -L$(CUDA_HOME)/lib64 -lcudart $(LDFLAGS)
+	$(MPICC) -o $@ $^ -L$(CUDA_HOME)/lib64 $(CUDA_LIBS) $(LDFLAGS)
 
 $(CUDA_BIN): $(CUDA_C_OBJS) $(CUDA_KERNEL_OBJ) $(CUDA_PIPELINE_OBJ)
-	$(NVCC) -o $@ $^ $(LDFLAGS)
+	$(NVCC) -o $@ $^ $(CUDA_LIBS) $(LDFLAGS)
 
 $(CUDA_BUILD)/%.o: src/%.c $(HEADERS) include/gpu_matmul.h
 	@mkdir -p $(dir $@)
@@ -85,7 +86,7 @@ $(CUDA_TEST_HELPERS_OBJ): src/helpers.c include/helpers.h
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(CUDA_TEST_BIN): $(CUDA_TEST_OBJ) $(CUDA_TEST_HELPERS_OBJ) $(CUDA_KERNEL_OBJ)
-	$(NVCC) -o $@ $^ $(LDFLAGS)
+	$(NVCC) -o $@ $^ $(CUDA_LIBS) $(LDFLAGS)
 
 $(CUDA_STEP_TEST_OBJ): test/gpu_step_test.c include/model.h include/train.h include/gpu_pipeline.h include/gpu_matmul.h
 	@mkdir -p $(dir $@)
@@ -95,7 +96,7 @@ $(CUDA_STEP_TEST_OBJ): test/gpu_step_test.c include/model.h include/train.h incl
 $(CUDA_STEP_TEST_BIN): $(CUDA_STEP_TEST_OBJ) $(CUDA_TEST_HELPERS_OBJ) \
                        $(CUDA_BUILD)/model.o $(CUDA_BUILD)/normalization.o \
                        $(CUDA_BUILD)/train.o $(CUDA_KERNEL_OBJ) $(CUDA_PIPELINE_OBJ)
-	$(NVCC) -o $@ $^ $(LDFLAGS)
+	$(NVCC) -o $@ $^ $(CUDA_LIBS) $(LDFLAGS)
 
 run: $(BIN)
 	./$(BIN)

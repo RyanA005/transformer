@@ -28,6 +28,7 @@ import argparse
 import csv
 import hashlib
 import json
+import os
 import random
 import re
 import subprocess
@@ -533,6 +534,8 @@ def load_eval_examples(
     seed: int,
     limit: int,
     oracle_cache: Path | None = None,
+    max_c_chars: int = 0,
+    prefer_short: bool = True,
 ) -> list[dict]:
     rows: list[dict] = []
     with jsonl.open() as f:
@@ -545,6 +548,10 @@ def load_eval_examples(
                 continue
             if "id" not in row:
                 row["id"] = str(line_i)
+            c_len = len(row["c"])
+            if max_c_chars > 0 and c_len > max_c_chars:
+                continue
+            row["_c_len"] = c_len
             rows.append(row)
 
     if not rows:
@@ -563,6 +570,8 @@ def load_eval_examples(
             and blob.get("seed") == seed
             and blob.get("val_ratio") == val_ratio
             and blob.get("limit") == limit
+            and blob.get("max_c_chars") == max_c_chars
+            and blob.get("prefer_short") == prefer_short
             and blob.get("mtime_ns") == stamp
             and blob.get("examples")
         ):
@@ -581,10 +590,15 @@ def load_eval_examples(
     else:
         chosen = [rows[i] for i in order]
 
+    # Prefer short C: generation is autoregressive and dominates wall time.
+    if prefer_short:
+        chosen.sort(key=lambda r: int(r.get("_c_len", len(r["c"]))))
+
     cache = _load_oracle_cache(oracle_cache)
     ready: list[dict] = []
     skipped = 0
     for row in chosen:
+        row.pop("_c_len", None)
         if attach_tests(row, cache, oracle_cache):
             ready.append(row)
             if limit > 0 and len(ready) >= limit:
@@ -595,7 +609,9 @@ def load_eval_examples(
         raise SystemExit(f"no examples with tests or a working C oracle in {jsonl}")
     print(
         f"eval set: {len(ready)} examples "
-        f"(skipped {skipped} without a working oracle)",
+        f"(skipped {skipped} without a working oracle"
+        f"{', short-first' if prefer_short else ''}"
+        f"{f', max_c_chars={max_c_chars}' if max_c_chars else ''})",
         flush=True,
     )
     if set_cache is not None:
@@ -604,6 +620,8 @@ def load_eval_examples(
             "seed": seed,
             "val_ratio": val_ratio,
             "limit": limit,
+            "max_c_chars": max_c_chars,
+            "prefer_short": prefer_short,
             "mtime_ns": stamp,
             "examples": ready,
         }
@@ -698,6 +716,23 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--max-new", type=int, default=512)
     p.add_argument("--gen-timeout", type=float, default=240.0)
     p.add_argument("--jobs", type=int, default=1, help="parallel generate/score workers")
+    p.add_argument(
+        "--max-c-chars",
+        type=int,
+        default=0,
+        help="only score examples whose C source is <= this many chars (0 = no cap)",
+    )
+    p.add_argument(
+        "--prefer-short",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="score shortest C first (much faster generations)",
+    )
+    p.add_argument(
+        "--quick",
+        action="store_true",
+        help="fast desktop defaults: limit=16 max-new=192 max-c-chars=400 jobs=max(2,ncpu//2)",
+    )
     p.add_argument("--offset", type=int, default=0, help="skip this many examples in the eval set")
     p.add_argument("--count", type=int, default=0, help="score at most this many examples (0 = rest)")
     p.add_argument("--json-out", type=Path, default=None, help="write shard sums for a later merge")
@@ -711,6 +746,18 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--details", type=Path, default=None, help="optional per-example CSV")
     p.add_argument("--append-details", action="store_true")
     args = p.parse_args(argv)
+
+    if args.quick:
+        if args.limit == 64:
+            args.limit = 16
+        if args.max_new == 512:
+            args.max_new = 192
+        if args.max_c_chars == 0:
+            args.max_c_chars = 400
+        if args.jobs == 1:
+            args.jobs = max(2, (os.cpu_count() or 4) // 2)
+        if args.gen_timeout == 240.0:
+            args.gen_timeout = 60.0
 
     args.ckpt = args.ckpt.resolve()
     args.data = args.data.resolve()
@@ -739,6 +786,8 @@ def main(argv: list[str] | None = None) -> int:
         seed=args.seed,
         limit=args.limit,
         oracle_cache=args.oracle_cache,
+        max_c_chars=args.max_c_chars,
+        prefer_short=args.prefer_short,
     )
     if args.offset < 0:
         print("--offset must be >= 0", file=sys.stderr)

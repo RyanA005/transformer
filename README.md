@@ -2,21 +2,33 @@
 
 This project is a full transformer written from scratch in C.
 
-**Fresh laptop, one GPU**
+**Fresh desktop / one GPU (1660 Ti etc.)**
 
 Install `gcc`, `make`, `python3`, the NVIDIA driver, and `nvcc`. The dataset
-is not in git. Then:
+is not in git. Experimental fast path (cuBLAS matmuls + cheap evals):
 
 ```sh
-git clone --branch testing/validation-curve https://github.com/RyanA005/transformer.git
+git clone --branch testing/cublas-longrun https://github.com/RyanA005/transformer.git
 cd transformer
-python3 tools/single_gpu_curve.py --jsonl /path/to/dataset.jsonl
+
+# nice graphs fast (64-example overfit, context 512)
+JSONL=/path/to/dataset.jsonl ./tools/desktop_1660.sh overfit
+
+# wild 500k-step run with sparse cheap correctness
+JSONL=/path/to/dataset.jsonl ./tools/desktop_1660.sh longrun
 ```
 
-That builds for this GPU, prepares `data/` from the jsonl, and trains.
-Loss is written every step. Correctness is written into the same CSV every
-100 steps (`--every N` changes that). Context defaults to 1024. The file is
-`data/curves/cuda_long.csv`.
+Or call the driver directly:
+
+```sh
+python3 tools/single_gpu_curve.py --profile overfit --jsonl /path/to/dataset.jsonl --rebuild
+python3 tools/single_gpu_curve.py --profile longrun --jsonl /path/to/dataset.jsonl --rebuild
+```
+
+Defaults on this branch: context **512**, correctness on **short C only**,
+parallel `--jobs`, and CE `val_loss` every N steps (not every step) so
+training stays fast. cuBLAS backs device GEMMs (`TRANSFORMER_NO_CUBLAS=1`
+falls back to the tiled kernel).
 
 
 **Prepare data**
