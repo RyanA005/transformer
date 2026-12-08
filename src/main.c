@@ -35,6 +35,7 @@ struct app_config {
     int val_batches;   /* max val examples per eval; 0 = use all held-out */
     int max_new_tokens;
     int generate;
+    int quiet;         /* generate: print only asm tokens (no banners) */
     int seed_preamble; /* default on: inject universal asm header after <asm> */
     float lr;
     float wd;
@@ -54,7 +55,7 @@ static void usage(const char *argv0) {
             "          [--lr F] [--wd F] [--dim N] [--context N] [--layers N] [--heads N]\n"
             "          [--ckpt PATH] [--save-every N] [--log PATH] [--seed N]\n"
             "  infer:  %s --generate [--ckpt PATH] [--data DIR] [--prompt TEXT]\n"
-            "          [--max-new N] [--no-preamble]\n",
+            "          [--max-new N] [--no-preamble] [--quiet]\n",
             argv0, argv0);
 }
 
@@ -72,6 +73,7 @@ static int parse_args(int argc, char **argv, struct app_config *cfg, int report)
     cfg->val_batches = 64;
     cfg->max_new_tokens = 128;
     cfg->generate = 0;
+    cfg->quiet = 0;
     cfg->seed_preamble = 1;
     cfg->lr = 1e-3f;
     cfg->wd = 0.01f;
@@ -87,6 +89,8 @@ static int parse_args(int argc, char **argv, struct app_config *cfg, int report)
         const char *val = (i + 1 < argc) ? argv[i + 1] : NULL;
         if (strcmp(arg, "--generate") == 0) {
             cfg->generate = 1;
+        } else if (strcmp(arg, "--quiet") == 0) {
+            cfg->quiet = 1;
         } else if (strcmp(arg, "--no-preamble") == 0) {
             cfg->seed_preamble = 0;
         } else if (strcmp(arg, "--data") == 0 && val) {
@@ -352,11 +356,16 @@ static int run_generate(const struct app_config *cfg) {
         }
     }
 
-    printf("prompt:\n%s", cfg->prompt);
-    if (cfg->seed_preamble)
-        printf("--- seeded asm preamble ---\n%s", preamble);
-    printf("--- generating ---\n");
-    fflush(stdout);
+    if (!cfg->quiet) {
+        printf("prompt:\n%s", cfg->prompt);
+        if (cfg->seed_preamble)
+            printf("--- seeded asm preamble ---\n%s", preamble);
+        printf("--- generating ---\n");
+        fflush(stdout);
+    } else if (cfg->seed_preamble) {
+        /* quiet correctness eval needs the seeded header in the asm text */
+        fputs(preamble, stdout);
+    }
 
     float *probs = malloc(t.vocab_size * sizeof(float));
     if (!probs) {
@@ -386,9 +395,14 @@ static int run_generate(const struct app_config *cfg) {
         ids[seq_len++] = (int)next;
         generated++;
         fputs(id_to_token[next], stdout);
-        fflush(stdout);
+        if (!cfg->quiet) fflush(stdout);
     }
-    printf("\n--- done (%d new tokens) ---\n", generated);
+    if (cfg->quiet) {
+        fputc('\n', stdout);
+        fflush(stdout);
+    } else {
+        printf("\n--- done (%d new tokens) ---\n", generated);
+    }
     free(probs);
 
     free(ids);

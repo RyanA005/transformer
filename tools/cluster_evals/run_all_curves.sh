@@ -52,6 +52,12 @@ PREP_WORKERS="${PREP_WORKERS:-1}"
 DRIVE_FOLDER_ID="1zK-DK7rL8BNGV2H9yLrgKF1WtSorpZ2J"
 DRIVE_FOLDER_URL="https://drive.google.com/drive/folders/${DRIVE_FOLDER_ID}"
 
+# Correctness eval (generate asm → compile → run saved tests)
+JSONL="${JSONL:-/home/gpgpup/project/dataset_combined.jsonl}"
+CORRECTNESS_LIMIT="${CORRECTNESS_LIMIT:-64}"
+CORRECTNESS_MAX_NEW="${CORRECTNESS_MAX_NEW:-512}"
+SKIP_CORRECTNESS="${SKIP_CORRECTNESS:-0}"
+
 export PATH="/usr/lib64/openmpi/bin:${PATH:-}"
 
 die() { echo "ERROR: $*" >&2; exit 1; }
@@ -122,7 +128,10 @@ log "data=$DATA out=$OUT np=$NP val_every=$VAL_EVERY val_batches=$VAL_BATCHES"
 
 if [[ "$BUILD" == 1 ]]; then
   log "building binaries in $REPO"
-  [[ "$SKIP_SERIAL" == 1 ]] || make -j"$(nproc)"
+  # CPU binary is required for --generate / correctness even when serial training is skipped
+  if [[ "$SKIP_SERIAL" != 1 || "$SKIP_CORRECTNESS" != 1 ]]; then
+    make -j"$(nproc)"
+  fi
   [[ "$SKIP_MPI" == 1 ]] || { have mpicc || die "mpicc missing"; make mpi; }
   if [[ "$SKIP_CUDA" != 1 || "$SKIP_MPI_CUDA" != 1 ]]; then
     have nvcc || die "nvcc missing (needed for cuda / mpi-cuda)"
@@ -191,6 +200,56 @@ if [[ "$SKIP_MPI_CUDA" != 1 ]]; then
     --log "$OUT/mpi_cuda_${NP}x_loss_${STEPS_MPI_CUDA}.csv"
 fi
 
+run_correctness() {
+  local label="$1"
+  local ckpt="$2"
+  local bin="$3"
+  local step="$4"
+  [[ "$SKIP_CORRECTNESS" == 1 ]] && return 0
+  [[ -f "$JSONL" ]] || die "JSONL for correctness missing: $JSONL (set JSONL=...)"
+  [[ -x "$bin" ]] || die "binary missing for correctness: $bin"
+  log "correctness eval ($label) limit=$CORRECTNESS_LIMIT"
+  python3 "$REPO/tools/correctness_eval.py" \
+    --ckpt "$ckpt" \
+    --data "$DATA" \
+    --jsonl "$JSONL" \
+    --bin "$bin" \
+    --val-ratio "$VAL_RATIO" \
+    --seed 1337 \
+    --limit "$CORRECTNESS_LIMIT" \
+    --max-new "$CORRECTNESS_MAX_NEW" \
+    --step "$step" \
+    --out "$OUT/correctness_${label}.csv" \
+    --details "$OUT/correctness_${label}_details.csv"
+}
+
+# Generate/correctness always uses the CPU binary; checkpoints are portable.
+CORR_BIN="$REPO/transformer"
+if [[ "$SKIP_SERIAL" != 1 ]]; then
+  run_correctness serial \
+    "$CKPT_DIR/adamw_serial_${STEPS_SERIAL}.ckpt" \
+    "$CORR_BIN" \
+    "$STEPS_SERIAL"
+fi
+if [[ "$SKIP_CUDA" != 1 ]]; then
+  run_correctness cuda \
+    "$CKPT_DIR/adamw_cuda_${STEPS_CUDA}.ckpt" \
+    "$CORR_BIN" \
+    "$STEPS_CUDA"
+fi
+if [[ "$SKIP_MPI" != 1 ]]; then
+  run_correctness mpi \
+    "$CKPT_DIR/adamw_mpi_${STEPS_MPI}.ckpt" \
+    "$CORR_BIN" \
+    "$STEPS_MPI"
+fi
+if [[ "$SKIP_MPI_CUDA" != 1 ]]; then
+  run_correctness mpi_cuda \
+    "$CKPT_DIR/mpi_cuda_${NP}x_${STEPS_MPI_CUDA}.ckpt" \
+    "$CORR_BIN" \
+    "$STEPS_MPI_CUDA"
+fi
+
 log "done — CSVs to upload:"
 ls -la "$OUT"/*.csv
 cat <<EOF
@@ -201,6 +260,10 @@ NEXT STEP (required):
   Folder id: $DRIVE_FOLDER_ID
   Local path: $OUT/*.csv
 
-Do NOT upload checkpoints. CSV header is:
+Do NOT upload checkpoints.
+
+Loss CSV header:
   step,loss,val_loss,seq_len,example
+Correctness CSV header:
+  step,passed,total,pass_rate,ckpt
 EOF

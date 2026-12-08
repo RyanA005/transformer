@@ -1,82 +1,87 @@
-# Validation curve regen (laptop cluster)
+# Validation + correctness curves (laptop cluster)
 
-Hand this folder to the **head-node agent**. Goal: regenerate train + validation
-loss CSVs for the four run types (serial / mpi / cuda / mpi+cuda), then upload
-**only the CSVs** to Google Drive.
+Hand this folder to the **head-node agent**. Goal:
+
+1. Regenerate train + **validation loss** CSVs (next-token CE on a holdout)
+2. Run **correctness eval** on each final checkpoint (generate asm → compile → pass saved tests)
+3. Upload **only the CSVs** to Google Drive
 
 ## Deliverable
 
-Upload every `*.csv` produced under:
+Upload every `*.csv` under:
 
 ```text
 ~/evals/transformer/data/curves/
 ```
 
-into this Drive folder (create nothing else unless asked):
+into:
 
 ```text
 https://drive.google.com/drive/folders/1zK-DK7rL8BNGV2H9yLrgKF1WtSorpZ2J
 ```
 
-Folder id: `1zK-DK7rL8BNGV2H9yLrgKF1WtSorpZ2J`  
-Parent project Drive: https://drive.google.com/drive/folders/1DDX6Iawhk5ZIsF9JEPwhNt_6TSsrNu8r
+Folder id: `1zK-DK7rL8BNGV2H9yLrgKF1WtSorpZ2J`
 
-CSV columns: `step,loss,val_loss,seq_len,example`  
-`val_loss` is filled every step (smooth curve; runs are slow).
+### Two metrics
+
+| Metric | Meaning | CSV |
+|--------|---------|-----|
+| `loss` / `val_loss` | next-token cross-entropy (every step) | `adamw_*_loss_*.csv`, `mpi_cuda_*_loss_*.csv` |
+| `pass_rate` | fraction of holdout examples whose **generated asm passes the dataset tests** | `correctness_*.csv` |
+
+Correctness is the real “does it compile/run right?” score. Validation loss is the smooth training curve.
 
 ## What the head agent should do
 
-1. Put `run_all_curves.sh` somewhere on the head node (e.g. `~/evals/run_all_curves.sh`).
-2. Ensure prerequisites already match prior cluster runs:
-   - prepared dataset at `/home/gpgpup/project/data_big` (or set `DATA=...`)
-   - `~/hosts` with one LAN IP per laptop (`slots=1`)
-   - passwordless SSH between nodes
-   - OpenMPI + CUDA/nvcc on nodes that need them
+1. Copy `run_all_curves.sh` to the head node (e.g. `~/evals/run_all_curves.sh`).
+2. Prerequisites (same as prior cluster runs):
+   - prepared tokens: `/home/gpgpup/project/data_big`
+   - JSONL with tests: `/home/gpgpup/project/dataset_combined.jsonl` (or set `JSONL=...`)
+   - `~/hosts` with one LAN IP per laptop
+   - passwordless SSH; OpenMPI + CUDA where needed
 3. Run:
 
 ```bash
 chmod +x ~/evals/run_all_curves.sh
 DATA=/home/gpgpup/project/data_big \
+JSONL=/home/gpgpup/project/dataset_combined.jsonl \
 HOSTFILE=~/hosts \
 NP=4 \
+CORRECTNESS_LIMIT=64 \
 ~/evals/run_all_curves.sh
 ```
 
-The script will:
+4. Upload **only** `~/evals/transformer/data/curves/*.csv` to the Drive folder. Skip checkpoints.
 
-- clone/update `https://github.com/RyanA005/transformer` branch `testing/validation-curve` into `~/evals/transformer`
-- rsync that tree to worker hosts from `~/hosts` (for mpi+cuda)
-- build serial / mpi / cuda / mpi-cuda
-- run all four curve jobs
-- print the CSV paths to upload
+## Expected CSV outputs
 
-4. Upload **only** the CSVs from `~/evals/transformer/data/curves/*.csv` to the Drive folder above. Skip checkpoints.
+Loss curves (header `step,loss,val_loss,seq_len,example`):
 
-## Expected outputs
+- `adamw_serial_loss_1000.csv`
+- `adamw_mpi_loss_250.csv`
+- `adamw_cuda_1000.csv`
+- `mpi_cuda_4x_loss_1000.csv`
 
-| Mode | Default steps | Example CSV name |
-|------|---------------|------------------|
-| serial | 1000 | `adamw_serial_loss_1000.csv` |
-| mpi | 250 | `adamw_mpi_loss_250.csv` |
-| cuda | 1000 | `adamw_cuda_1000.csv` |
-| mpi+cuda | 1000 | `mpi_cuda_4x_loss_1000.csv` |
+Correctness (header `step,passed,total,pass_rate,ckpt`):
+
+- `correctness_serial.csv`
+- `correctness_mpi.csv`
+- `correctness_cuda.csv`
+- `correctness_mpi_cuda.csv`
+
+Optional per-example detail files `correctness_*_details.csv` may be uploaded too.
 
 ## Useful overrides
 
 ```bash
-# skip a mode
+SKIP_CORRECTNESS=1 ./run_all_curves.sh          # loss curves only
+CORRECTNESS_LIMIT=16 ./run_all_curves.sh        # cheaper correctness
 SKIP_SERIAL=1 SKIP_MPI=1 ./run_all_curves.sh
-
-# shorter smoke
-STEPS_SERIAL=50 STEPS_MPI=20 STEPS_CUDA=50 STEPS_MPI_CUDA=20 VAL_BATCHES=8 ./run_all_curves.sh
-
-# already cloned / built
-SKIP_CLONE=1 BUILD=0 PREP_WORKERS=0 ./run_all_curves.sh
+STEPS_SERIAL=50 VAL_BATCHES=8 CORRECTNESS_LIMIT=8 ./run_all_curves.sh  # smoke
 ```
 
-## Notes for the agent
+## Notes
 
-- Eval every step is intentional; do not “optimize” by raising `--val-every`.
-- Do not change model hyperparams unless asked (`dim=128 context=512 layers=4 heads=4 lr=0.001`).
-- If mpi+cuda hangs at start, pin the LAN NIC as in the repo `MPI_CUDA_GUIDE.md`.
-- Prefer uploading via whatever Drive access you have (MCP / rclone / browser). Filename should stay the CSV basename.
+- Correctness: model generates asm from `c`, then the same gcc+driver checks as neural-compiler-dataset `test.py`.
+- Do not raise `--val-every`; every-step val loss is intentional.
+- Generate/correctness uses the CPU `transformer` binary on each checkpoint (weights are portable).

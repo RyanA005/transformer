@@ -34,7 +34,21 @@ validation curve for plotting. The log header is
 skip eval). Disable with `--val-ratio 0` or `--val-every 0`.
 
 To regenerate the four laptop-cluster CSV curves (serial / mpi / cuda /
-mpi+cuda), see `tools/regen_curves.sh`.
+mpi+cuda), see `tools/cluster_evals/` (script + agent README).
+
+**Correctness eval** (functional, not CE): generate asm from held-out `c`,
+then compile/run against the dataset’s saved tests — same checks as
+neural-compiler-dataset `test.py`:
+
+```sh
+python3 tools/correctness_eval.py \
+  --ckpt model.ckpt --data data_big \
+  --jsonl /path/to/dataset.jsonl --limit 64 \
+  --bin ./transformer --out data/curves/correctness.csv
+```
+
+Reports `pass_rate = passed/total`. Validation `val_loss` is still next-token
+cross-entropy for smooth training curves.
 
 **CUDA training**
 
