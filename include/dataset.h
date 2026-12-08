@@ -29,4 +29,11 @@ void dataset_free(struct dataset *ds);
 int dataset_example_window(const struct dataset *ds, size_t index,
                            size_t max_tokens, int *out_ids, size_t *out_len);
 
+/*
+  Deterministic prefix window for validation: take the first min(len, max_tokens)
+  tokens. Same return contract as dataset_example_window.
+*/
+int dataset_example_prefix(const struct dataset *ds, size_t index,
+                           size_t max_tokens, int *out_ids, size_t *out_len);
+
 #endif

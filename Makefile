@@ -29,7 +29,7 @@ MPI_CUDA_BUILD = build/mpi_cuda
 MPI_CUDA_C_OBJS = $(patsubst src/%.c,$(MPI_CUDA_BUILD)/%.o,$(SRC))
 CUDA_HOME ?= $(patsubst %/bin/nvcc,%,$(shell which $(NVCC)))
 
-TEST_BINS = test/tokenizer_test test/math_test test/overfit_test test/pipeline_test
+TEST_BINS = test/tokenizer_test test/math_test test/overfit_test test/pipeline_test test/validation_test
 
 .PHONY: all mpi cuda-matmul mpi-cuda cuda-test cuda-step-test clean run test
 
@@ -114,6 +114,9 @@ test/overfit_test: test/overfit_test.c $(LIB_SRC) include/helpers.h include/mode
 
 test/pipeline_test: test/pipeline_test.c $(PIPELINE_SRC) include/dataset.h include/helpers.h include/model.h include/train.h include/normalization.h
 	$(CC) $(CFLAGS) -o $@ test/pipeline_test.c $(PIPELINE_SRC) $(LDFLAGS)
+
+test/validation_test: test/validation_test.c $(PIPELINE_SRC) include/dataset.h include/helpers.h include/model.h include/train.h include/normalization.h
+	$(CC) $(CFLAGS) -o $@ test/validation_test.c $(PIPELINE_SRC) $(LDFLAGS)
 
 clean:
 	rm -f $(BIN) $(MPI_BIN) $(MPI_CUDA_BIN) $(CUDA_BIN) $(TEST_BINS) $(CUDA_TEST_BIN) $(CUDA_STEP_TEST_BIN)

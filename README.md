@@ -3,15 +3,34 @@
 This project is a full transformer written from scratch in C.
 
 
+**Prepare data**
+
+```sh
+python3 tools/prepare_data.py /path/to/dataset.jsonl -o data --val-ratio 0.1
+```
+
+`--val-ratio` still writes the full set under `data/`, and also creates
+`data/train` and `data/val` with a shared vocab for explicit splits.
+
 **CPU training**
 
 ```sh
 make
 ./transformer --data data --steps 100 --ckpt serial.ckpt --log data/serial_loss.csv
 
+# or with an explicit prepared split:
+./transformer --data data/train --val-data data/val --steps 100 \
+  --ckpt serial.ckpt --log data/serial_loss.csv
+
 make mpi
 mpirun -np 4 ./transformer_mpi --data data --steps 100 --ckpt mpi.ckpt --log data/mpi_loss.csv
 ```
+
+Training defaults to a 10% hold-out (`--val-ratio 0.1`) and evaluates mean
+validation loss every 100 steps (`--val-every 100`), capped at 64 examples
+(`--val-batches 64`). The CSV log is `step,loss,val_loss,seq_len,example`
+so you can plot train and validation curves together (`val_loss` is blank
+on steps that skip eval). Disable with `--val-ratio 0` or `--val-every 0`.
 
 **CUDA training**
 
@@ -20,7 +39,7 @@ and all forward/backward activations stay resident in a device-side mirror
 (`src/gpu_pipeline.cu`), so the host only uploads token ids and downloads
 the loss scalar. Layer norm, attention, GELU, cross entropy, and the SGD
 update all run as kernels; weights sync back to the host only for
-checkpoint saves.
+checkpoint saves. Validation uses a forward-only device path (`gpu_eval_loss`).
 
 ```sh
 make cuda-test

@@ -427,3 +427,14 @@ float train_gradients(const struct transformer *t, struct runtime *rt, struct gr
     if (model_backward(t, rt, g, token_ids) != 0) return -1.0f;
     return loss;
 }
+
+float eval_loss(const struct transformer *t, struct runtime *rt,
+                const int *token_ids, size_t seq_len) {
+#ifdef USE_GPU_MATMUL
+    if (gpu_pipeline_active())
+        return gpu_eval_loss(token_ids, seq_len);
+#endif
+    if (t == NULL || rt == NULL || token_ids == NULL || seq_len < 2) return -1.0f;
+    if (model_forward(t, rt, token_ids, seq_len) != 0) return -1.0f;
+    return cross_entropy_next_token(rt, token_ids);
+}

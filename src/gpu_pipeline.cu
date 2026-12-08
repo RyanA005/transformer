@@ -908,6 +908,19 @@ float gpu_train_gradients(const int *token_ids, size_t seq_len) {
     return loss;
 }
 
+float gpu_eval_loss(const int *token_ids, size_t seq_len) {
+    if (!ctx.active || token_ids == NULL || seq_len < 2 || seq_len > ctx.max_seq_len)
+        return -1.0f;
+
+    if (copy_h2d(ctx.token_ids, token_ids, seq_len * sizeof(int)) != 0)
+        return -1.0f;
+    if (gpu_forward(seq_len) != 0) return -1.0f;
+
+    float loss = gpu_loss(seq_len);
+    if (loss < 0.0f || !isfinite(loss)) return -1.0f;
+    return loss;
+}
+
 int gpu_adam_init(void) {
     if (!ctx.active) return -1;
     if (ctx.adam_ready) return 0;

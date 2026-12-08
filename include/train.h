@@ -31,6 +31,13 @@ int model_backward(const struct transformer *t, struct runtime *rt,
 float train_gradients(const struct transformer *t, struct runtime *rt, struct grads *g,
                       const int *token_ids, size_t seq_len);
 
+/*
+  Forward-only next-token cross entropy for validation.
+  Does not touch grads or optimizer state. Returns mean loss, or -1 on error.
+*/
+float eval_loss(const struct transformer *t, struct runtime *rt,
+                const int *token_ids, size_t seq_len);
+
 /* Adam(W) hyperparameters, shared by the CPU and device implementations */
 #define ADAM_BETA1 0.9f
 #define ADAM_BETA2 0.95f

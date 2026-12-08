@@ -133,13 +133,28 @@ done:
     return rc;
 }
 
+static int copy_example_slice(const struct dataset *ds, size_t index,
+                              size_t start, size_t take,
+                              int *out_ids, size_t *out_len) {
+    if (ds == NULL || out_ids == NULL || out_len == NULL) return -1;
+    if (index >= ds->num_examples || take < 2) return -1;
+
+    size_t len = ds->lengths[index];
+    if (start >= len || start + take > len) return -1;
+
+    const int32_t *src = ds->tokens + ds->offsets[index] + start;
+    for (size_t i = 0; i < take; i++)
+        out_ids[i] = (int)src[i];
+    *out_len = take;
+    return 0;
+}
+
 int dataset_example_window(const struct dataset *ds, size_t index,
                            size_t max_tokens, int *out_ids, size_t *out_len) {
     if (ds == NULL || out_ids == NULL || out_len == NULL) return -1;
     if (index >= ds->num_examples || max_tokens < 2) return -1;
 
     size_t len = ds->lengths[index];
-    const int32_t *src = ds->tokens + ds->offsets[index];
     size_t start = 0;
     size_t take = len;
 
@@ -147,10 +162,15 @@ int dataset_example_window(const struct dataset *ds, size_t index,
         start = (size_t)(rand() % (int)(len - max_tokens + 1));
         take = max_tokens;
     }
-    if (take < 2) return -1;
+    return copy_example_slice(ds, index, start, take, out_ids, out_len);
+}
 
-    for (size_t i = 0; i < take; i++)
-        out_ids[i] = (int)src[start + i];
-    *out_len = take;
-    return 0;
+int dataset_example_prefix(const struct dataset *ds, size_t index,
+                           size_t max_tokens, int *out_ids, size_t *out_len) {
+    if (ds == NULL || out_ids == NULL || out_len == NULL) return -1;
+    if (index >= ds->num_examples || max_tokens < 2) return -1;
+
+    size_t len = ds->lengths[index];
+    size_t take = len < max_tokens ? len : max_tokens;
+    return copy_example_slice(ds, index, 0, take, out_ids, out_len);
 }

@@ -31,6 +31,12 @@ int gpu_pipeline_active(void);
 */
 float gpu_train_gradients(const int *token_ids, size_t seq_len);
 
+/*
+  Forward + cross entropy only (no backward). For validation curves.
+  Returns the loss, or -1.0f on error.
+*/
+float gpu_eval_loss(const int *token_ids, size_t seq_len);
+
 /* device-side AdamW: moments live in the pipeline, valid after gpu_adam_init */
 int gpu_adam_init(void);
 int gpu_adam_step(float lr, float wd);
