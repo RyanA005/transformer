@@ -103,7 +103,7 @@ def parse_args() -> argparse.Namespace:
             out=here / "data" / "curves" / "cuda_long.csv",
         ),
         "overfit": dict(
-            every=50, context=512, steps=20000, val_batches=8,
+            every=50, context=1024, steps=20000, val_batches=8,
             limit=16, max_new=128, gen_timeout=90.0, subset=64,
             out=here / "data" / "curves" / "desktop_overfit.csv",
         ),
@@ -193,19 +193,22 @@ def ensure_data(repo: Path, args: argparse.Namespace) -> tuple[Path, Path]:
     if not jsonl.is_file():
         raise SystemExit(f"ERROR: jsonl not found: {jsonl}")
 
+    max_len = int(args.context) if args.context else 0
     if args.data is not None:
         data = args.data.resolve()
     elif args.subset and args.subset > 0:
-        data = (repo / "data" / f"overfit_{args.subset}").resolve()
+        data = (repo / "data" / f"overfit_{args.subset}_ctx{max_len}").resolve()
     else:
         data = (repo / "data").resolve()
 
     need_prepare = args.force_prepare or not prepared(data)
-    if not need_prepare and args.subset and args.subset > 0:
-        # Re-prepare if an existing dir was built for a different subset size.
+    if not need_prepare and (args.subset or max_len):
+        # Re-prepare if subset / context filter changed.
         try:
             meta = __import__("json").loads((data / "meta.json").read_text())
-            if int(meta.get("subset", meta.get("num_examples", -1))) != int(args.subset):
+            if args.subset and int(meta.get("subset", -1)) != int(args.subset):
+                need_prepare = True
+            if max_len and int(meta.get("max_len", -1)) != max_len:
                 need_prepare = True
         except (OSError, ValueError, TypeError):
             need_prepare = True
@@ -213,7 +216,8 @@ def ensure_data(repo: Path, args: argparse.Namespace) -> tuple[Path, Path]:
     if need_prepare:
         print(
             f"preparing {jsonl} -> {data}"
-            + (f" (subset={args.subset})" if args.subset else ""),
+            + (f" (subset={args.subset})" if args.subset else "")
+            + (f" (max_len={max_len})" if max_len else ""),
             flush=True,
         )
         cmd = [
@@ -229,6 +233,9 @@ def ensure_data(repo: Path, args: argparse.Namespace) -> tuple[Path, Path]:
         ]
         if args.subset and args.subset > 0:
             cmd.extend(["--subset", str(args.subset)])
+        if max_len > 0 and (args.subset and args.subset > 0):
+            # Overfit: every kept example must fit in the model window.
+            cmd.extend(["--max-len", str(max_len)])
         rc = subprocess.call(cmd)
         if rc != 0 or not prepared(data):
             raise SystemExit("ERROR: prepare_data failed")
@@ -390,12 +397,14 @@ def main() -> int:
     scores: dict[str, dict[str, str]] = {}
     published = -1
     offset = 0
+    score_log_offset = 0
     pending: tuple[str, Path] | None = None
     scoring: subprocess.Popen[str] | None = None
     scoring_step: str | None = None
     scoring_snap: Path | None = None
     score_out = log_dir / "cuda_long_score_row.csv"
-    score_log = open(log_dir / "cuda_long_score.log", "a")
+    score_log_path = log_dir / "cuda_long_score.log"
+    score_log = open(score_log_path, "a")
 
     def refresh() -> None:
         nonlocal published
@@ -403,6 +412,19 @@ def main() -> int:
         if len(rows) != published:
             publish(args.out, rows, scores)
             published = len(rows)
+
+    def drain_score_log() -> None:
+        """Mirror correctness_eval output to the console while train is paused."""
+        nonlocal score_log_offset
+        score_log.flush()
+        if not score_log_path.is_file():
+            return
+        with score_log_path.open() as f:
+            f.seek(score_log_offset)
+            chunk = f.read()
+            score_log_offset = f.tell()
+        for line in chunk.splitlines():
+            print(f"[score] {line}", flush=True)
 
     def measure_val_loss(snap: Path) -> str:
         cmd_val = [
@@ -417,19 +439,21 @@ def main() -> int:
             cmd_val.extend(["--val-data", str(val_data)])
         else:
             cmd_val.extend(["--val-ratio", str(args.val_ratio)])
+        print(f"[score] measuring CE val_loss on {snap.name} …", flush=True)
         try:
             out = subprocess.check_output(cmd_val, text=True, stderr=subprocess.STDOUT)
         except subprocess.CalledProcessError as exc:
-            print(f"eval-val failed:\n{exc.output}", flush=True)
+            print(f"[score] eval-val failed:\n{exc.output}", flush=True)
             return ""
         for line in out.splitlines():
+            print(f"[score] {line}", flush=True)
             if line.startswith("val_loss="):
                 return line.split("=", 1)[1].strip()
-        print(f"eval-val produced no val_loss line:\n{out}", flush=True)
+        print(f"[score] eval-val produced no val_loss line", flush=True)
         return ""
 
     def start_score(step: str, snap: Path) -> subprocess.Popen[str]:
-        nonlocal trainer_stopped
+        nonlocal trainer_stopped, score_log_offset
         rows = read_loss_rows(loss_csv)
         match = next((r for r in rows if r[0] == step), None)
         loss = match[1] if match else ""
@@ -439,9 +463,9 @@ def main() -> int:
         # Free the GPU: freeze training before CE val + CUDA generate.
         stop_trainer(proc)
         trainer_stopped = True
+        print(f"[score] train paused at step {step}", flush=True)
         val = measure_val_loss(snap)
         if val:
-            print(f"val_loss={val} at step {step}", flush=True)
             scores.setdefault(step, {})["val_loss"] = val
             refresh()
         # Overfit subsets: score the same kept examples (val_ratio 0 = all).
@@ -466,7 +490,9 @@ def main() -> int:
             "--oracle-cache", str(oracle),
             "--out", str(score_out),
         ]
-        print(f"scoring step {step} (GPU, train paused)", flush=True)
+        print(f"[score] correctness scoring step {step} (GPU generate) …", flush=True)
+        score_log.flush()
+        score_log_offset = score_log_path.stat().st_size if score_log_path.is_file() else 0
         return subprocess.Popen(
             command,
             stdout=score_log,
@@ -477,7 +503,9 @@ def main() -> int:
     try:
         while True:
             refresh()
-            if train_log.is_file():
+            if scoring is not None:
+                drain_score_log()
+            if train_log.is_file() and not trainer_stopped:
                 with train_log.open() as f:
                     f.seek(offset)
                     chunk = f.read()
@@ -511,6 +539,7 @@ def main() -> int:
                         pending = (step, snap)
 
             if scoring is not None and scoring.poll() is not None:
+                drain_score_log()
                 if scoring.returncode == 0 and score_out.is_file():
                     with score_out.open(newline="") as f:
                         found = list(csv.DictReader(f))

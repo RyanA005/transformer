@@ -220,6 +220,7 @@ def prepare(
     val_ratio: float = 0.0,
     seed: int = 1337,
     subset: int = 0,
+    max_len: int = 0,
 ) -> dict:
     out_dir.mkdir(parents=True, exist_ok=True)
     vocab = Vocab()
@@ -239,19 +240,39 @@ def prepare(
                 raise SystemExit(f"missing c/asm fields at line {line_no}")
             rows.append(row)
 
+    # Encode first so we can filter by full example length (fits in context).
+    encoded: list[tuple[dict, list[int]]] = []
+    skipped_long = 0
+    for row in rows:
+        ids = build_example_ids(row["c"], row["asm"], vocab, grow=True)
+        if not ids:
+            continue
+        if max_len > 0 and len(ids) > max_len:
+            skipped_long += 1
+            continue
+        encoded.append((row, ids))
+
+    if max_len > 0:
+        print(
+            f"max_len={max_len}: kept {len(encoded)} examples, "
+            f"skipped {skipped_long} longer than context",
+            flush=True,
+        )
+
     if subset > 0:
         if subset < 2:
             raise SystemExit("--subset must be >= 2 (need train and val)")
+        if len(encoded) < subset:
+            raise SystemExit(
+                f"only {len(encoded)} examples fit max_len={max_len}, "
+                f"need subset={subset} (raise --context / --max-len)"
+            )
         rng = random.Random(seed)
-        rng.shuffle(rows)
-        if subset < len(rows):
-            rows = rows[:subset]
+        rng.shuffle(encoded)
+        encoded = encoded[:subset]
 
-    examples: list[list[int]] = []
-    for row in rows:
-        ids = build_example_ids(row["c"], row["asm"], vocab, grow=True)
-        if ids:
-            examples.append(ids)
+    rows = [row for row, _ in encoded]
+    examples = [ids for _, ids in encoded]
 
     if subset > 0:
         # Keep the exact overfit slice for correctness scoring.
@@ -275,6 +296,7 @@ def prepare(
     full_meta["val_ratio"] = val_ratio
     full_meta["seed"] = seed
     full_meta["subset"] = subset if subset > 0 else num_examples
+    full_meta["max_len"] = max_len
 
     if val_ratio > 0.0:
         if not (0.0 < val_ratio < 1.0):
@@ -361,6 +383,12 @@ def main(argv: list[str] | None = None) -> int:
         default=0,
         help="if >0, shuffle then keep only this many examples (overfit sets)",
     )
+    parser.add_argument(
+        "--max-len",
+        type=int,
+        default=0,
+        help="if >0, drop examples longer than this many tokens (fit context)",
+    )
     args = parser.parse_args(argv)
 
     if not args.dataset.is_file():
@@ -372,6 +400,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.subset < 0:
         print("--subset must be >= 0", file=sys.stderr)
         return 1
+    if args.max_len < 0:
+        print("--max-len must be >= 0", file=sys.stderr)
+        return 1
 
     meta = prepare(
         args.dataset,
@@ -379,6 +410,7 @@ def main(argv: list[str] | None = None) -> int:
         val_ratio=args.val_ratio,
         seed=args.seed,
         subset=args.subset,
+        max_len=args.max_len,
     )
     print(
         f"wrote {meta['num_examples']} examples, "
