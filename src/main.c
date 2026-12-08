@@ -68,7 +68,7 @@ static int parse_args(int argc, char **argv, struct app_config *cfg, int report)
     cfg->steps = 20000;
     cfg->start_step = 0;
     cfg->save_every = 1000;
-    cfg->val_every = 100;
+    cfg->val_every = 1;   /* every step -> smooth validation curve */
     cfg->val_batches = 64;
     cfg->max_new_tokens = 128;
     cfg->generate = 0;
@@ -764,7 +764,8 @@ static int run_train(const struct app_config *cfg, int rank, int nprocs) {
                         abs_step, loss, seq_len, index);
             if (step % 10 == 0 || have_val) fflush(logf);
         }
-        if (report_step || have_val) {
+        /* CSV gets every step; console stays sparse even when val runs every step. */
+        if (report_step) {
             if (have_val) {
                 printf("step %5d  loss=%.6f  val=%.6f  seq_len=%zu  example=%zu  "
                        "%.1f ms  %.0f tok/s\n",

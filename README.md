@@ -27,10 +27,14 @@ mpirun -np 4 ./transformer_mpi --data data --steps 100 --ckpt mpi.ckpt --log dat
 ```
 
 Training defaults to a 10% hold-out (`--val-ratio 0.1`) and evaluates mean
-validation loss every 100 steps (`--val-every 100`), capped at 64 examples
-(`--val-batches 64`). The CSV log is `step,loss,val_loss,seq_len,example`
-so you can plot train and validation curves together (`val_loss` is blank
-on steps that skip eval). Disable with `--val-ratio 0` or `--val-every 0`.
+validation loss **every step** (`--val-every 1`), capped at 64 examples
+(`--val-batches 64`). That is slower, but the CSV gets a smooth train +
+validation curve for plotting. The log header is
+`step,loss,val_loss,seq_len,example` (`val_loss` is blank only on steps that
+skip eval). Disable with `--val-ratio 0` or `--val-every 0`.
+
+To regenerate the four laptop-cluster CSV curves (serial / mpi / cuda /
+mpi+cuda), see `tools/regen_curves.sh`.
 
 **CUDA training**
 
