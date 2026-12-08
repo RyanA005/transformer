@@ -403,13 +403,15 @@ def main() -> int:
         # Free the GPU: freeze training before CUDA generate starts.
         stop_trainer(proc)
         trainer_stopped = True
+        # Overfit subsets: score the same kept examples (val_ratio 0 = all).
+        score_val_ratio = 0.0 if (args.subset and args.subset > 0) else args.val_ratio
         command = [
             sys.executable, "-u", str(eval_py),
             "--ckpt", str(snap),
             "--data", str(args.data),
             "--jsonl", str(args.jsonl),
             "--bin", str(gpu_bin),
-            "--val-ratio", str(args.val_ratio),
+            "--val-ratio", str(score_val_ratio),
             "--seed", str(args.seed),
             "--limit", str(args.limit),
             "--max-new", str(args.max_new),
