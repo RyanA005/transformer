@@ -8,7 +8,7 @@ Install `gcc`, `make`, `python3`, the NVIDIA driver, and `nvcc`. The dataset
 is not in git. Experimental fast path (cuBLAS matmuls + cheap evals):
 
 ```sh
-git clone --branch testing/cublas-longrun https://github.com/RyanA005/transformer.git
+git clone --branch cursor/cublas-longrun-ab2b https://github.com/RyanA005/transformer.git
 cd transformer
 
 # nice graphs fast (64-example overfit, context 512)

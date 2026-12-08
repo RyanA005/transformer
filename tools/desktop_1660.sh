@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Fast desktop launcher for a 1660 Ti (sm_75) on ryan-desktop.
-# Branch: testing/cublas-longrun
+# Branch: cursor/cublas-longrun-ab2b
 #
 # Usage (on the desktop):
 #   JSONL=~/evals/dataset_combined.jsonl ./tools/desktop_1660.sh overfit
