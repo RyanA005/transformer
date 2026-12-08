@@ -150,14 +150,16 @@ def publish(out: Path, rows: list[list[str]], scores: dict[str, dict[str, str]])
         w = csv.DictWriter(f, fieldnames=HEADER)
         w.writeheader()
         for rec in rows:
+            scored = scores.get(rec[0], {})
             row = {
                 "step": rec[0],
                 "loss": rec[1],
-                "val_loss": rec[2],
+                # Prefer CE measured at score time; train log leaves this blank.
+                "val_loss": scored.get("val_loss") or rec[2],
                 "seq_len": rec[3],
                 "example": rec[4],
             }
-            row.update(scores.get(rec[0], {}))
+            row.update({k: v for k, v in scored.items() if k != "val_loss"})
             w.writerow({k: row.get(k, "") for k in HEADER})
     os.replace(tmp, out)
 
@@ -319,12 +321,19 @@ def main() -> int:
     snap_dir.mkdir(parents=True, exist_ok=True)
     loss_csv.unlink(missing_ok=True)
 
+    train_data = args.data
+    val_data: Path | None = None
+    train_split = args.data / "train"
+    val_split = args.data / "val"
+    if prepared(train_split) and prepared(val_split):
+        train_data = train_split
+        val_data = val_split
+
     cmd = [
         str(gpu_bin),
-        "--data", str(args.data),
-        "--val-ratio", str(args.val_ratio),
-        "--val-every", "1",
-        "--val-batches", str(args.val_batches),
+        "--data", str(train_data),
+        # CE val_loss is measured only during score (--eval-val), not every step.
+        "--val-every", "0",
         "--lr", str(args.lr),
         "--wd", str(args.wd),
         "--dim", str(args.dim),
@@ -337,6 +346,10 @@ def main() -> int:
         "--ckpt", str(ckpt),
         "--log", str(loss_csv),
     ]
+    if val_data is not None:
+        cmd.extend(["--val-data", str(val_data)])
+    else:
+        cmd.extend(["--val-ratio", str(args.val_ratio)])
     print(
         f"single-gpu curve profile={args.profile} every={args.every} "
         f"context={args.context} steps={args.steps} subset={args.subset} "
@@ -391,18 +404,46 @@ def main() -> int:
             publish(args.out, rows, scores)
             published = len(rows)
 
+    def measure_val_loss(snap: Path) -> str:
+        cmd_val = [
+            str(gpu_bin),
+            "--eval-val",
+            "--ckpt", str(snap),
+            "--data", str(train_data),
+            "--val-batches", str(args.val_batches),
+            "--seed", str(args.seed),
+        ]
+        if val_data is not None:
+            cmd_val.extend(["--val-data", str(val_data)])
+        else:
+            cmd_val.extend(["--val-ratio", str(args.val_ratio)])
+        try:
+            out = subprocess.check_output(cmd_val, text=True, stderr=subprocess.STDOUT)
+        except subprocess.CalledProcessError as exc:
+            print(f"eval-val failed:\n{exc.output}", flush=True)
+            return ""
+        for line in out.splitlines():
+            if line.startswith("val_loss="):
+                return line.split("=", 1)[1].strip()
+        print(f"eval-val produced no val_loss line:\n{out}", flush=True)
+        return ""
+
     def start_score(step: str, snap: Path) -> subprocess.Popen[str]:
         nonlocal trainer_stopped
         rows = read_loss_rows(loss_csv)
         match = next((r for r in rows if r[0] == step), None)
         loss = match[1] if match else ""
-        val = match[2] if match else ""
         seq = match[3] if match else ""
         example = match[4] if match else ""
         score_out.unlink(missing_ok=True)
-        # Free the GPU: freeze training before CUDA generate starts.
+        # Free the GPU: freeze training before CE val + CUDA generate.
         stop_trainer(proc)
         trainer_stopped = True
+        val = measure_val_loss(snap)
+        if val:
+            print(f"val_loss={val} at step {step}", flush=True)
+            scores.setdefault(step, {})["val_loss"] = val
+            refresh()
         # Overfit subsets: score the same kept examples (val_ratio 0 = all).
         score_val_ratio = 0.0 if (args.subset and args.subset > 0) else args.val_ratio
         command = [
@@ -475,7 +516,10 @@ def main() -> int:
                         found = list(csv.DictReader(f))
                     if found:
                         score = {k: found[-1].get(k, "") for k in RATE_COLS}
-                        scores[scoring_step or ""] = score
+                        slot = scores.setdefault(scoring_step or "", {})
+                        # Keep val_loss measured just before this score.
+                        score.pop("val_loss", None)
+                        slot.update(score)
                         refresh()
                         print(
                             "wrote step "

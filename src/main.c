@@ -35,6 +35,7 @@ struct app_config {
     int val_batches;   /* max val examples per eval; 0 = use all held-out */
     int max_new_tokens;
     int generate;
+    int eval_val;      /* load ckpt, print one CE val_loss, exit */
     int quiet;         /* generate: print only asm tokens (no banners) */
     int seed_preamble; /* default on: inject universal asm header after <asm> */
     float lr;
@@ -55,8 +56,10 @@ static void usage(const char *argv0) {
             "          [--lr F] [--wd F] [--dim N] [--context N] [--layers N] [--heads N]\n"
             "          [--ckpt PATH] [--save-every N] [--log PATH] [--seed N]\n"
             "  infer:  %s --generate [--ckpt PATH] [--data DIR] [--prompt TEXT]\n"
-            "          [--max-new N] [--no-preamble] [--quiet]\n",
-            argv0, argv0);
+            "          [--max-new N] [--no-preamble] [--quiet]\n"
+            "  eval:   %s --eval-val --ckpt PATH [--data DIR] [--val-data DIR]\n"
+            "          [--val-ratio F] [--val-batches N] [--seed N]\n",
+            argv0, argv0, argv0);
 }
 
 static int parse_args(int argc, char **argv, struct app_config *cfg, int report) {
@@ -73,6 +76,7 @@ static int parse_args(int argc, char **argv, struct app_config *cfg, int report)
     cfg->val_batches = 64;
     cfg->max_new_tokens = 128;
     cfg->generate = 0;
+    cfg->eval_val = 0;
     cfg->quiet = 0;
     cfg->seed_preamble = 1;
     cfg->lr = 1e-3f;
@@ -89,6 +93,8 @@ static int parse_args(int argc, char **argv, struct app_config *cfg, int report)
         const char *val = (i + 1 < argc) ? argv[i + 1] : NULL;
         if (strcmp(arg, "--generate") == 0) {
             cfg->generate = 1;
+        } else if (strcmp(arg, "--eval-val") == 0) {
+            cfg->eval_val = 1;
         } else if (strcmp(arg, "--quiet") == 0) {
             cfg->quiet = 1;
         } else if (strcmp(arg, "--no-preamble") == 0) {
@@ -148,6 +154,20 @@ static int parse_args(int argc, char **argv, struct app_config *cfg, int report)
     if (cfg->generate) {
         if (cfg->max_new_tokens < 1) {
             if (report) fprintf(stderr, "invalid --max-new\n");
+            return -1;
+        }
+        return 0;
+    }
+
+    if (cfg->eval_val) {
+        if (cfg->val_batches < 0 || cfg->val_ratio < 0.0f || cfg->val_ratio >= 1.0f) {
+            if (report) fprintf(stderr, "invalid --eval-val config\n");
+            return -1;
+        }
+        if (cfg->val_data_dir == NULL && cfg->val_ratio <= 0.0f) {
+            if (report) {
+                fprintf(stderr, "--eval-val needs --val-data or --val-ratio > 0\n");
+            }
             return -1;
         }
         return 0;
@@ -842,6 +862,105 @@ done:
     return rc;
 }
 
+/* One-shot CE validation for a checkpoint (used by curve scoring). */
+static int run_eval_val(const struct app_config *cfg) {
+    struct dataset ds = {0};
+    struct dataset val_ds = {0};
+    struct transformer t = {0};
+    struct runtime rt = {0};
+    int *window = NULL;
+    size_t *train_idx = NULL;
+    size_t *val_idx = NULL;
+    size_t n_train = 0;
+    size_t n_val = 0;
+    int own_val_dataset = 0;
+    int rc = 1;
+    const struct dataset *val_source = NULL;
+
+    if (dataset_load(&ds, cfg->data_dir) != 0) {
+        fprintf(stderr, "failed to load dataset from %s\n", cfg->data_dir);
+        goto done;
+    }
+    if (model_load(&t, cfg->ckpt_path) != 0) {
+        fprintf(stderr, "failed to load checkpoint %s\n", cfg->ckpt_path);
+        goto done;
+    }
+    if (t.vocab_size != ds.vocab_size) {
+        fprintf(stderr, "model vocab %zu != dataset vocab %zu\n",
+                t.vocab_size, ds.vocab_size);
+        goto done;
+    }
+
+    if (cfg->val_data_dir != NULL && cfg->val_data_dir[0] != '\0') {
+        if (dataset_load(&val_ds, cfg->val_data_dir) != 0) {
+            fprintf(stderr, "failed to load val dataset from %s\n", cfg->val_data_dir);
+            goto done;
+        }
+        if (val_ds.vocab_size != ds.vocab_size) {
+            fprintf(stderr, "val vocab %zu != train vocab %zu\n",
+                    val_ds.vocab_size, ds.vocab_size);
+            goto done;
+        }
+        own_val_dataset = 1;
+        n_val = val_ds.num_examples;
+        val_idx = malloc(n_val * sizeof(*val_idx));
+        if (val_idx == NULL) goto done;
+        for (size_t i = 0; i < n_val; i++) val_idx[i] = i;
+        val_source = &val_ds;
+    } else {
+        if (build_ratio_split(ds.num_examples, cfg->val_ratio, cfg->seed,
+                              &train_idx, &n_train, &val_idx, &n_val) != 0) {
+            fprintf(stderr, "failed to build train/val split\n");
+            goto done;
+        }
+        val_source = &ds;
+    }
+    if (n_val == 0) {
+        fprintf(stderr, "no validation examples\n");
+        goto done;
+    }
+
+    if (runtime_init(&rt, &t) != 0) {
+        fprintf(stderr, "runtime_init failed\n");
+        goto done;
+    }
+#ifdef USE_GPU_MATMUL
+    if (gpu_pipeline_init(&t) != 0) {
+        fprintf(stderr, "gpu pipeline init failed\n");
+        goto done;
+    }
+#endif
+    window = malloc(t.max_context * sizeof(*window));
+    if (window == NULL) {
+        fprintf(stderr, "window alloc failed\n");
+        goto done;
+    }
+
+    float val_loss = evaluate_split(val_source, val_idx, n_val,
+                                    (size_t)cfg->val_batches, &t, &rt, window,
+                                    0, 1);
+    if (!isfinite(val_loss) || val_loss < 0.0f) {
+        fprintf(stderr, "validation failed\n");
+        goto done;
+    }
+    printf("val_loss=%.6f\n", val_loss);
+    fflush(stdout);
+    rc = 0;
+
+done:
+    free(window);
+    free(train_idx);
+    free(val_idx);
+#ifdef USE_GPU_MATMUL
+    gpu_pipeline_shutdown();
+#endif
+    runtime_free(&rt);
+    model_free(&t);
+    if (own_val_dataset) dataset_free(&val_ds);
+    dataset_free(&ds);
+    return rc;
+}
+
 int main(int argc, char **argv) {
     int rank = 0;
     int nprocs = 1;
@@ -858,6 +977,8 @@ int main(int argc, char **argv) {
         srand(cfg.seed);
         if (cfg.generate) {
             if (rank == 0) rc = run_generate(&cfg);
+        } else if (cfg.eval_val) {
+            if (rank == 0) rc = run_eval_val(&cfg);
         } else {
             rc = run_train(&cfg, rank, nprocs);
 #ifdef USE_MPI
@@ -867,7 +988,7 @@ int main(int argc, char **argv) {
         }
     }
 #ifdef USE_MPI
-    if (pargc == 0 && cfg.generate)
+    if (pargc == 0 && (cfg.generate || cfg.eval_val))
         MPI_Bcast(&rc, 1, MPI_INT, 0, MPI_COMM_WORLD);
     MPI_Finalize();
 #endif
